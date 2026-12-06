@@ -238,7 +238,7 @@ func TestMyflvxSubscriptionsArePerUser(t *testing.T) {
 	if strings.Contains(file.Content, "Admin-Only") {
 		t.Fatalf("generated subscription must only use the owner's nodes:\n%s", file.Content)
 	}
-	for _, expected := range []string{"sniffer:", "override-destination: false", "skip-dst-address:", "fc00::/7", "doh.pub/dns-query", "#海外 DNS", "ipv6: true"} {
+	for _, expected := range []string{"sniffer:", "override-destination: false", "skip-dst-address:", "fc00::/7", "doh.pub/dns-query", "#海外 DNS", "ipv6: true", "+.nexon.com", "+.maplestory.com", "+.sdo.com"} {
 		if !strings.Contains(file.Content, expected) {
 			t.Errorf("missing default setting %q", expected)
 		}
@@ -400,7 +400,8 @@ MATCH,🐟 漏网之鱼`, "\n")
 		Rules  []string                  `yaml:"rules"`
 		Groups []proxykit.ProxyGroupSpec `yaml:"proxy-groups"`
 		DNS    struct {
-			Nameserver []string `yaml:"nameserver"`
+			Nameserver   []string `yaml:"nameserver"`
+			FakeIPFilter []string `yaml:"fake-ip-filter"`
 		} `yaml:"dns"`
 	}
 	checkDownload := func(id int64, want []string) downloadedConfig {
@@ -456,6 +457,14 @@ MATCH,🐟 漏网之鱼`, "\n")
 			!strings.HasSuffix(doc.DNS.Nameserver[1], "#"+dnsGroup) || groupIndex(doc.Groups, rfcGroup) < 0 {
 			t.Fatalf("subscription %d has incorrect DNS or RFC-EMBY groups", id)
 		}
+		if g := doc.Groups[groupIndex(doc.Groups, dnsGroup)]; g.Type != "select" || g.Hidden || g.Lazy {
+			t.Fatalf("subscription %d overseas DNS group should be visible select: %+v", id, g)
+		}
+		for _, domain := range []string{"+.nexon.com", "+.nexon.net", "+.maplestory.com", "+.sdo.com"} {
+			if !slices.Contains(doc.DNS.FakeIPFilter, domain) {
+				t.Fatalf("subscription %d missing fake-ip-filter %q: %v", id, domain, doc.DNS.FakeIPFilter)
+			}
+		}
 	}
 	for _, old := range []struct {
 		version int
@@ -472,6 +481,26 @@ MATCH,🐟 漏网之鱼`, "\n")
 		}
 		mustAPI(t, router, admin, "/api/v1/subscription/update", map[string]any{"id": id, "genConfig": editable}, nil)
 		checkSafeDownload(id, overseasGroup)
+	}
+
+	v4Groups := slices.Clone(standard.Groups)
+	v4Groups[groupIndex(v4Groups, overseasGroup)] = proxykit.ProxyGroupSpec{
+		Name: overseasGroup, Type: "fallback", IncludeAllNodes: true,
+		URL: "https://www.gstatic.com/generate_204", Interval: 300, Lazy: true, Hidden: true,
+	}
+	v4ID := seedLegacy(proxykit.GeneratorConfig{
+		AllNodes: true, Template: "standard", Groups: v4Groups, Rules: standard.Rules,
+	}, 4)
+	checkSafeDownload(v4ID, overseasGroup)
+	if g := loadEditor(v4ID).Groups[groupIndex(loadEditor(v4ID).Groups, overseasGroup)]; g.Type != "select" || g.Hidden || g.Lazy {
+		t.Fatalf("version 4 hidden overseas DNS group did not migrate in editor: %+v", g)
+	}
+	v4CustomID := seedLegacy(proxykit.GeneratorConfig{
+		AllNodes: true, Template: "standard", Groups: legacyGroups, Rules: legacyRules,
+	}, 4)
+	checkDownload(v4CustomID, legacyRules)
+	if g := loadEditor(v4CustomID).Groups[ai]; !slices.Equal(g.Proxies, legacyGroups[ai].Proxies) {
+		t.Fatalf("version 4 explicitly saved AI group was migrated: %+v", g)
 	}
 
 	collision := cfg

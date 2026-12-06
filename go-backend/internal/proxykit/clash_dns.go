@@ -73,13 +73,22 @@ func dnsProxyTarget(server string) string {
 	return target
 }
 
+func isLegacyOverseasDNSGroup(group ProxyGroupSpec) bool {
+	if len(group.Proxies) != 0 {
+		return false
+	}
+	group.Name = strings.TrimSpace(group.Name)
+	group.Proxies = nil
+	return reflect.DeepEqual(group, legacyOverseasDNSGroupV1())
+}
+
 func isBuiltinOverseasDNSGroup(group ProxyGroupSpec) bool {
 	if len(group.Proxies) != 0 {
 		return false
 	}
 	group.Name = strings.TrimSpace(group.Name)
 	group.Proxies = nil
-	return reflect.DeepEqual(group, overseasDNSGroup())
+	return reflect.DeepEqual(group, overseasDNSGroup()) || reflect.DeepEqual(group, legacyOverseasDNSGroupV1())
 }
 
 func appendBuiltinDNSGroup(groups []ProxyGroupSpec, groupNames, allNodeNames map[string]bool, refs []dnsProxyReference) ([]ProxyGroupSpec, string, string) {

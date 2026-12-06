@@ -110,7 +110,8 @@ func usesDefaultBaseConfig(stored string) bool {
 	switch strings.TrimSpace(strings.ReplaceAll(stored, "\r\n", "\n")) {
 	case "", strings.TrimSpace(DefaultBaseConfig),
 		strings.TrimSpace(legacyGeneralSettingsV1 + legacyDNSSettingsV1),
-		strings.TrimSpace(legacyGeneralSettingsV2 + legacyDNSSettingsV1):
+		strings.TrimSpace(legacyGeneralSettingsV2 + legacyDNSSettingsV1),
+		strings.TrimSpace(baseGeneralSettings + legacyDNSSettingsV2):
 		return true
 	}
 	return false
@@ -150,6 +151,57 @@ const legacyDNSSettingsV1 = `dns:
     - https://doh.pub/dns-query
 `
 
+const legacyDNSSettingsV2 = `dns:
+  enable: true
+  ipv6: true
+  listen: 127.0.0.1:1053
+  enhanced-mode: fake-ip
+  fake-ip-range: 198.18.0.1/16
+  respect-rules: false
+  fake-ip-filter:
+    - "*"
+    - "+.localhost"
+    - "+.lan"
+    - "+.local"
+    - "+.home.arpa"
+    - "+.internal"
+    - "geosite:private"
+    - "+.msftconnecttest.com"
+    - "+.msftncsi.com"
+    - "localhost.ptlogin2.qq.com"
+    - "+.stun.*.*"
+    - "+.stun.*.*.*"
+    - "time.*.com"
+    - "ntp.*.com"
+    - "+.pool.ntp.org"
+  default-nameserver:
+    - https://223.5.5.5/dns-query
+    - 119.29.29.29
+  proxy-server-nameserver:
+    - "https://223.5.5.5/dns-query#DIRECT"
+    - "https://doh.pub/dns-query#DIRECT"
+  nameserver:
+    - "https://1.1.1.1/dns-query#` + groupOverseasDNS + `"
+    - "https://8.8.8.8/dns-query#` + groupOverseasDNS + `"
+  # 私有域名默认返回 NXDOMAIN。这也会影响 Plex、Tailscale、NAS 和公司内网。
+  # 需要内网解析时，在拦截规则之前将实际使用的后缀指向可信内网 DNS。
+  nameserver-policy:
+    "localhost.ptlogin2.qq.com,+.msftconnecttest.com,+.msftncsi.com,time.*.com,ntp.*.com,+.pool.ntp.org":
+      - "https://223.5.5.5/dns-query#DIRECT"
+      - "https://doh.pub/dns-query#DIRECT"
+    "*,+.localhost,+.lan,+.local,+.home.arpa,+.internal": "rcode://name_error"
+    "geosite:private": "rcode://name_error"
+    "+.cn":
+      - "https://223.5.5.5/dns-query#DIRECT"
+      - "https://doh.pub/dns-query#DIRECT"
+    "geosite:category-ai-!cn,youtube,netflix,disney,spotify,telegram,github,google":
+      - "https://1.1.1.1/dns-query#` + groupOverseasDNS + `"
+      - "https://8.8.8.8/dns-query#` + groupOverseasDNS + `"
+    "geosite:cn,apple-cn,apple@cn,microsoft@cn":
+      - "https://223.5.5.5/dns-query#DIRECT"
+      - "https://doh.pub/dns-query#DIRECT"
+`
+
 const baseDNSSettings = `dns:
   enable: true
   ipv6: true
@@ -173,6 +225,22 @@ const baseDNSSettings = `dns:
     - "time.*.com"
     - "ntp.*.com"
     - "+.pool.ntp.org"
+    - "+.nexon.com"
+    - "+.nexon.net"
+    - "+.nexon.io"
+    - "+.nexon.co.jp"
+    - "+.nexon.co.kr"
+    - "+.nexoncdn.co.kr"
+    - "+.nexongames.co.kr"
+    - "+.nexonstatic.com"
+    - "+.maplestory.com"
+    - "+.maplesea.com"
+    - "+.asiasoftsea.com"
+    - "+.playpark.com"
+    - "+.playpark.net"
+    - "+.beanfun.com"
+    - "+.gamania.com"
+    - "+.sdo.com"
   default-nameserver:
     - https://223.5.5.5/dns-query
     - 119.29.29.29
@@ -312,11 +380,19 @@ func (cfg *GeneratorConfig) UpgradeLegacyTemplateRules(version int) {
 
 // UpgradeLegacyTemplateConfig migrates stored defaults without replacing customized settings.
 func (cfg *GeneratorConfig) UpgradeLegacyTemplateConfig(version int) {
-	if version >= 4 {
+	if version >= 5 {
 		return
 	}
 	if usesDefaultBaseConfig(cfg.BaseConfig) {
 		cfg.BaseConfig = ""
+	}
+	for i := range cfg.Groups {
+		if isLegacyOverseasDNSGroup(cfg.Groups[i]) {
+			cfg.Groups[i] = overseasDNSGroup()
+		}
+	}
+	if version >= 4 {
+		return
 	}
 	if cfg.Template == "" || cfg.Template == "standard" {
 		cfg.upgradeLegacyStandard(version)
@@ -383,11 +459,15 @@ func selectGroup(name string, members []string, includeNodes bool) ProxyGroupSpe
 	return ProxyGroupSpec{Name: name, Type: "select", Proxies: members, IncludeAllNodes: includeNodes}
 }
 
-func overseasDNSGroup() ProxyGroupSpec {
+func legacyOverseasDNSGroupV1() ProxyGroupSpec {
 	group := autoGroup(groupOverseasDNS, "fallback")
 	group.Lazy = true
 	group.Hidden = true
 	return group
+}
+
+func overseasDNSGroup() ProxyGroupSpec {
+	return selectGroup(groupOverseasDNS, nil, true)
 }
 
 // Templates returns the built-in generator templates.

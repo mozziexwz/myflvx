@@ -27,6 +27,7 @@ type renderedSubscription struct {
 		IPv6               *bool          `yaml:"ipv6"`
 		Listen             string         `yaml:"listen"`
 		RespectRules       *bool          `yaml:"respect-rules"`
+		FakeIPFilter       []string       `yaml:"fake-ip-filter"`
 		DefaultNameservers []string       `yaml:"default-nameserver"`
 		Nameservers        []string       `yaml:"nameserver"`
 		DirectNameservers  []string       `yaml:"direct-nameserver"`
@@ -90,11 +91,26 @@ func TestRenderBuiltinDNSAndSniffer(t *testing.T) {
 				strings.Contains(result.Content, "https://1.12.12.12/") {
 				t.Fatal("expected private DNS isolation and supported domestic DoH")
 			}
+			for _, domain := range []string{
+				"+.nexon.com", "+.nexon.net", "+.nexon.io", "+.nexon.co.jp",
+				"+.nexon.co.kr", "+.nexoncdn.co.kr", "+.nexongames.co.kr", "+.nexonstatic.com",
+				"+.maplestory.com", "+.maplesea.com", "+.asiasoftsea.com",
+				"+.playpark.com", "+.playpark.net", "+.beanfun.com", "+.gamania.com", "+.sdo.com",
+			} {
+				if !slices.Contains(doc.DNS.FakeIPFilter, domain) {
+					t.Errorf("fake-ip-filter missing Nexon/MapleStory domain %q", domain)
+				}
+			}
+			for _, excluded := range []string{"+.recaptcha.net", "www.gstatic.com", "+.steampowered.com", "+.discord.com"} {
+				if slices.Contains(doc.DNS.FakeIPFilter, excluded) {
+					t.Errorf("fake-ip-filter should not include non-Nexon domain %q", excluded)
+				}
+			}
 			if doc.Groups[0].Name != groupSelect || doc.Groups[len(doc.Groups)-1].Name != groupOverseasDNS {
 				t.Fatalf("incorrect first or last group: %v", doc.Groups)
 			}
 			group := doc.group(t, groupOverseasDNS)
-			if group.Type != "fallback" || !group.Lazy || !group.Hidden || !slices.Equal(group.Proxies, []string{"remote"}) {
+			if group.Type != "select" || group.Lazy || group.Hidden || !slices.Equal(group.Proxies, []string{"remote"}) {
 				t.Fatalf("bad overseas group: %+v", group)
 			}
 			if len(result.Warnings) != 0 {
@@ -206,7 +222,13 @@ func TestRenderWarnsAboutCustomDNSAndAIDirectTargets(t *testing.T) {
 }
 
 func TestUpgradeLegacyBaseConfig(t *testing.T) {
-	for _, base := range []string{"", legacyGeneralSettingsV1 + legacyDNSSettingsV1, legacyGeneralSettingsV2 + legacyDNSSettingsV1, strings.TrimSpace(DefaultBaseConfig)} {
+	for _, base := range []string{
+		"",
+		legacyGeneralSettingsV1 + legacyDNSSettingsV1,
+		legacyGeneralSettingsV2 + legacyDNSSettingsV1,
+		baseGeneralSettings + legacyDNSSettingsV2,
+		strings.TrimSpace(DefaultBaseConfig),
+	} {
 		if !usesDefaultBaseConfig(base) || effectiveBaseConfig(base) != DefaultBaseConfig {
 			t.Fatal("saved built-in base did not resolve to the current default")
 		}
@@ -215,10 +237,44 @@ func TestUpgradeLegacyBaseConfig(t *testing.T) {
 		if cfg.BaseConfig != "" || groupIndex(cfg.Groups, groupOverseasDNS) != 1 {
 			t.Fatal("legacy built-in base should use the current default and gain the overseas group")
 		}
+		if g := cfg.Groups[1]; g.Type != "select" || g.Hidden || g.Lazy {
+			t.Fatalf("upgraded overseas group should be visible select: %+v", g)
+		}
+	}
+	v4 := GeneratorConfig{
+		Template:   "standard",
+		BaseConfig: strings.TrimSpace(baseGeneralSettings + legacyDNSSettingsV2),
+		Groups: []ProxyGroupSpec{
+			selectGroup(groupSelect, nil, true),
+			selectGroup(groupAI, []string{groupSelect, groupAuto}, true),
+			legacyOverseasDNSGroupV1(),
+		},
+		Rules: legacyStandardRules,
+	}
+	v4.UpgradeLegacyTemplateConfig(4)
+	if v4.BaseConfig != "" {
+		t.Fatalf("v4 verbatim default base should reset to empty, got %q", v4.BaseConfig)
+	}
+	if g := v4.Groups[2]; g.Type != "select" || g.Hidden || g.Lazy || !g.IncludeAllNodes || len(g.Proxies) != 0 {
+		t.Fatalf("v4 legacy hidden overseas DNS group did not upgrade: %+v", g)
+	}
+	if !slices.Equal(v4.Rules, legacyStandardRules) || !slices.Equal(v4.Groups[1].Proxies, []string{groupSelect, groupAuto}) {
+		t.Fatalf("v4 explicitly saved rules or AI group must not be rewritten: %+v", v4)
+	}
+	doc, _ := renderSubscriptionForTest(t, GeneratorConfig{
+		BaseConfig: strings.TrimSpace(baseGeneralSettings + legacyDNSSettingsV2),
+		Groups:     []ProxyGroupSpec{selectGroup(groupSelect, nil, true), legacyOverseasDNSGroupV1()},
+		Rules:      []string{"MATCH," + groupSelect},
+	}, Proxy{"name": "remote", "type": "ss"})
+	if g := doc.group(t, groupOverseasDNS); g.Type != "select" || g.Hidden || !slices.Equal(g.Proxies, []string{"remote"}) {
+		t.Fatalf("rendering legacy v4 hidden overseas group should emit visible select group: %+v", g)
+	}
+	if !slices.Contains(doc.DNS.FakeIPFilter, "+.nexon.com") {
+		t.Fatalf("rendering legacy v4 base config should include Nexon fake-ip-filter: %v", doc.DNS.FakeIPFilter)
 	}
 	const custom = "ipv6: false\ndns: {enable: false}"
 	cfg := GeneratorConfig{BaseConfig: custom}
-	cfg.UpgradeLegacyTemplateConfig(3)
+	cfg.UpgradeLegacyTemplateConfig(4)
 	if cfg.BaseConfig != custom || effectiveBaseConfig(cfg.BaseConfig) != custom || usesDefaultBaseConfig(custom) {
 		t.Fatal("custom base must be preserved")
 	}

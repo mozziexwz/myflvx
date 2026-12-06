@@ -84,7 +84,7 @@ type storedGeneratorConfig struct {
 	TemplateRulesVersion int `json:"templateRulesVersion"`
 }
 
-const currentTemplateRulesVersion = 4
+const currentTemplateRulesVersion = 5
 
 func decodeGenConfig(raw string) (proxykit.GeneratorConfig, error) {
 	var stored storedGeneratorConfig
