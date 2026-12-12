@@ -352,13 +352,45 @@ MATCH,🐟 漏网之鱼`, "\n")
 	adsIndex := slices.Index(standard.Rules, legacyRules[0])
 	const lastCIDR = "IP-CIDR6,2607:6bc0::/48,🤖 AI 服务,no-resolve"
 	asnIndex := slices.Index(standard.Rules, "IP-ASN,399358,🤖 AI 服务,no-resolve")
-	if asnIndex < 1 || adsIndex != asnIndex+2 || standard.Rules[asnIndex-1] != lastCIDR {
+	if asnIndex != 16 || standard.Rules[asnIndex-1] != lastCIDR {
 		t.Fatalf("Anthropic ASN must follow the inbound CIDRs and precede the general rules: %q", standard.Rules)
 	}
-	claudeGuard := standard.Rules[asnIndex+1]
-	if !strings.HasPrefix(claudeGuard, "AND,((NETWORK,UDP),(OR,") || !strings.HasSuffix(claudeGuard, ",REJECT") ||
-		!strings.Contains(claudeGuard, "(IP-ASN,399358,no-resolve)") {
-		t.Fatalf("incorrect Claude UDP guard: %q", claudeGuard)
+	additionalAI := []string{
+		"DOMAIN-SUFFIX,openai.com,🤖 AI 服务",
+		"DOMAIN-SUFFIX,chatgpt.com,🤖 AI 服务",
+		"DOMAIN-SUFFIX,oaistatic.com,🤖 AI 服务",
+		"DOMAIN-SUFFIX,oaiusercontent.com,🤖 AI 服务",
+		"DOMAIN,aiplatform.googleapis.com,🤖 AI 服务",
+		"DOMAIN,webchannel-robinfrontend-pa.googleapis.com,🤖 AI 服务",
+		"DOMAIN,optimizationguide-pa.googleapis.com,🤖 AI 服务",
+		"DOMAIN,ai.google.dev,🤖 AI 服务",
+		"DOMAIN-SUFFIX,gemini.google.com,🤖 AI 服务",
+		"DOMAIN-SUFFIX,aistudio.google.com,🤖 AI 服务",
+		"DOMAIN-SUFFIX,generativelanguage.googleapis.com,🤖 AI 服务",
+		"DOMAIN-SUFFIX,antigravity.google,🤖 AI 服务",
+		"DOMAIN-SUFFIX,antigravity-unleash.goog,🤖 AI 服务",
+		"DOMAIN,antigravity.googleapis.com,🤖 AI 服务",
+		"DOMAIN,antigravity-pa.googleapis.com,🤖 AI 服务",
+		"DOMAIN,cloudcode-pa.googleapis.com,🤖 AI 服务",
+		"DOMAIN,daily-cloudcode-pa.googleapis.com,🤖 AI 服务",
+		"DOMAIN,daily-cloudcode-pa.sandbox.googleapis.com,🤖 AI 服务",
+		"DOMAIN,autopush-cloudcode-pa.sandbox.googleapis.com,🤖 AI 服务",
+		"DOMAIN,cloudaicompanion.googleapis.com,🤖 AI 服务",
+	}
+	if adsIndex != asnIndex+len(additionalAI)+2 || !slices.Equal(standard.Rules[asnIndex+1:adsIndex-1], additionalAI) {
+		t.Fatalf("incorrect AI rules between Anthropic ASN and ads: %q", standard.Rules)
+	}
+	aiGuard := standard.Rules[adsIndex-1]
+	if !strings.HasPrefix(aiGuard, "AND,((NETWORK,UDP),(OR,(") || !strings.HasSuffix(aiGuard, "))),REJECT") {
+		t.Fatalf("incorrect explicit AI UDP guard: %q", aiGuard)
+	}
+	for _, matcher := range []string{
+		"(IP-ASN,399358,no-resolve)", "(DOMAIN-SUFFIX,openai.com)",
+		"(DOMAIN,aiplatform.googleapis.com)", "(DOMAIN-SUFFIX,antigravity.google)",
+	} {
+		if !strings.Contains(aiGuard, matcher) {
+			t.Errorf("explicit AI UDP guard missing %q", matcher)
+		}
 	}
 	const rfcRule = "DOMAIN-SUFFIX,rfc.uhdnow.com,RFC-EMBY"
 	const cnRule = "GEOIP,cn,🎯 全球直连"
@@ -376,7 +408,7 @@ MATCH,🐟 漏网之鱼`, "\n")
 		"IP-CIDR,160.79.104.0/23,🤖 AI 服务,no-resolve",
 		"IP-CIDR,153.61.224.0/22,🤖 AI 服务,no-resolve",
 	} {
-		if !slices.Contains(standard.Rules[:adsIndex], rule) {
+		if !slices.Contains(standard.Rules[:asnIndex], rule) {
 			t.Errorf("missing Claude rule ahead of general categories: %q", rule)
 		}
 	}
@@ -483,24 +515,49 @@ MATCH,🐟 漏网之鱼`, "\n")
 		checkSafeDownload(id, overseasGroup)
 	}
 
+	// Reconstruct the v4/v5 list independently of the current UDP guard.
+	var claudeMatchers []string
+	for _, rule := range standard.Rules[:asnIndex+1] {
+		claudeMatchers = append(claudeMatchers, "("+strings.Replace(rule, ","+aiGroup, "", 1)+")")
+	}
+	claudeGuard := "AND,((NETWORK,UDP),(OR,(" + strings.Join(claudeMatchers, ",") + "))),REJECT"
+	v4Rules := slices.Concat(standard.Rules[:asnIndex+1], []string{claudeGuard}, standard.Rules[adsIndex:])
 	v4Groups := slices.Clone(standard.Groups)
 	v4Groups[groupIndex(v4Groups, overseasGroup)] = proxykit.ProxyGroupSpec{
 		Name: overseasGroup, Type: "fallback", IncludeAllNodes: true,
 		URL: "https://www.gstatic.com/generate_204", Interval: 300, Lazy: true, Hidden: true,
 	}
-	v4ID := seedLegacy(proxykit.GeneratorConfig{
-		AllNodes: true, Template: "standard", Groups: v4Groups, Rules: standard.Rules,
-	}, 4)
-	checkSafeDownload(v4ID, overseasGroup)
-	if g := loadEditor(v4ID).Groups[groupIndex(loadEditor(v4ID).Groups, overseasGroup)]; g.Type != "select" || g.Hidden || g.Lazy {
-		t.Fatalf("version 4 hidden overseas DNS group did not migrate in editor: %+v", g)
-	}
-	v4CustomID := seedLegacy(proxykit.GeneratorConfig{
-		AllNodes: true, Template: "standard", Groups: legacyGroups, Rules: legacyRules,
-	}, 4)
-	checkDownload(v4CustomID, legacyRules)
-	if g := loadEditor(v4CustomID).Groups[ai]; !slices.Equal(g.Proxies, legacyGroups[ai].Proxies) {
-		t.Fatalf("version 4 explicitly saved AI group was migrated: %+v", g)
+	for _, old := range []struct {
+		version int
+		groups  []proxykit.ProxyGroupSpec
+	}{{4, v4Groups}, {5, standard.Groups}} {
+		id := seedLegacy(proxykit.GeneratorConfig{
+			AllNodes: true, Template: "standard", Groups: old.groups, Rules: v4Rules,
+		}, old.version)
+		checkSafeDownload(id, overseasGroup)
+		editable := loadEditor(id)
+		dns := groupIndex(editable.Groups, overseasGroup)
+		if !slices.Equal(editable.Rules, standard.Rules) || dns < 0 ||
+			editable.Groups[dns].Type != "select" || editable.Groups[dns].Hidden || editable.Groups[dns].Lazy {
+			t.Fatalf("version %d defaults did not migrate in editor: %+v", old.version, editable)
+		}
+
+		customID := seedLegacy(proxykit.GeneratorConfig{
+			AllNodes: true, Template: "standard", Groups: legacyGroups, Rules: legacyRules,
+		}, old.version)
+		checkDownload(customID, legacyRules)
+		custom := loadEditor(customID)
+		if !slices.Equal(custom.Rules, legacyRules) || !slices.Equal(custom.Groups[ai].Proxies, legacyGroups[ai].Proxies) {
+			t.Fatalf("version %d explicitly saved rules or AI group were migrated: %+v", old.version, custom)
+		}
+
+		// Saving the old defaults explicitly on the current panel must pin them as v6.
+		editable.Rules = v4Rules
+		mustAPI(t, router, admin, "/api/v1/subscription/update", map[string]any{"id": id, "genConfig": editable}, nil)
+		checkDownload(id, v4Rules)
+		if !slices.Equal(loadEditor(id).Rules, v4Rules) {
+			t.Fatalf("explicitly saved v%d rules were migrated again", old.version)
+		}
 	}
 
 	collision := cfg

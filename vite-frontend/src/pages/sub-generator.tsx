@@ -154,6 +154,15 @@ const udpGuardLabel = (rule: string, target: string) => {
     normalized.includes("CLAUDE.AI") ||
     normalized.includes("ANTHROPIC.COM")
   ) {
+    if (
+      normalized.includes("(DOMAIN-SUFFIX,OPENAI.COM)") ||
+      normalized.includes("(DOMAIN-SUFFIX,CHATGPT.COM)") ||
+      normalized.includes("(DOMAIN,AIPLATFORM.GOOGLEAPIS.COM)") ||
+      normalized.includes("(DOMAIN-SUFFIX,ANTIGRAVITY.GOOGLE)")
+    ) {
+      return "显式 AI UDP 防泄露兜底";
+    }
+
     return "Claude UDP 防泄露兜底";
   }
 

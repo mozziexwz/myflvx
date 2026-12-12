@@ -1,6 +1,7 @@
 package proxykit
 
 import (
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -218,6 +219,79 @@ func TestRenderWarnsAboutCustomDNSAndAIDirectTargets(t *testing.T) {
 	}
 	if !slices.Equal(doc.group(t, groupAI).Proxies, []string{"local dial"}) {
 		t.Fatal("explicit custom AI members must be preserved")
+	}
+}
+
+func TestRenderStandardExplicitAIRules(t *testing.T) {
+	doc, _ := renderSubscriptionForTest(t, GeneratorConfig{Template: "standard"}, Proxy{"name": "remote", "type": "ss"})
+	ads := slices.Index(doc.Rules, "GEOSITE,category-ads-all,🛑 广告拦截")
+	if ads != 38 {
+		t.Fatalf("expected 37 explicit AI rules and one UDP guard before ads, got %d rules", ads)
+	}
+	explicit := doc.Rules[:ads-1]
+	if !slices.Equal(explicit[:16], claudeRulesV2) || explicit[16] != claudeASNRule ||
+		!slices.Equal(explicit[17:21], openAIRules) || !slices.Equal(explicit[21:28], googleAIRules) ||
+		!slices.Equal(explicit[28:], antigravityRules) {
+		t.Fatalf("incorrect explicit AI rule order: %q", explicit)
+	}
+	var conditions []string
+	for _, rule := range explicit {
+		matcher, options, ok := strings.Cut(rule, ","+groupAI)
+		if !ok || (options != "" && options != ",no-resolve") {
+			t.Fatalf("unexpected AI target or options: %q", rule)
+		}
+		conditions = append(conditions, "("+matcher+options+")")
+	}
+	want := "AND,((NETWORK,UDP),(OR,(" + strings.Join(conditions, ",") + "))),REJECT"
+	if doc.Rules[ads-1] != want {
+		t.Fatalf("UDP guard must cover all explicit AI matchers: %q", doc.Rules[ads-1])
+	}
+}
+
+func TestUpgradeStandardRulesV4AndV5(t *testing.T) {
+	previous := legacyStandardRulesV4()
+	custom := slices.Clone(previous)
+	custom[0] = "DOMAIN-SUFFIX,anthropic.com,DIRECT"
+	ai := selectGroup(groupAI, []string{groupSelect, groupAuto}, true)
+	for _, version := range []int{4, 5} {
+		for _, tc := range []struct {
+			template string
+			groups   []ProxyGroupSpec
+			rules    []string
+			want     []string
+		}{
+			{"", nil, previous, standardRules()},
+			{"standard", []ProxyGroupSpec{ai}, previous, standardRules()},
+			{"standard", []ProxyGroupSpec{ai}, legacyStandardRules, legacyStandardRules},
+			{"standard", []ProxyGroupSpec{ai}, custom, custom},
+			{"standard", []ProxyGroupSpec{overseasDNSGroup()}, previous, previous},
+			{"minimal", nil, previous, previous},
+			{"global", nil, previous, previous},
+		} {
+			cfg := GeneratorConfig{Template: tc.template, Groups: slices.Clone(tc.groups), Rules: slices.Clone(tc.rules)}
+			cfg.UpgradeLegacyTemplateConfig(version)
+			if !slices.Equal(cfg.Rules, tc.want) || !reflect.DeepEqual(cfg.Groups, tc.groups) {
+				t.Fatalf("v%d %q unexpected migration for %q with groups %+v: %+v", version, tc.template, tc.rules[0], tc.groups, cfg)
+			}
+		}
+	}
+}
+
+func TestUpgradeStandardPreservesExplicitSettings(t *testing.T) {
+	for _, version := range []int{5, 6} {
+		cfg := GeneratorConfig{
+			Template: "standard", Rules: legacyStandardRulesV4(), BaseConfig: DefaultBaseConfig,
+			Groups: []ProxyGroupSpec{selectGroup(groupAI, nil, true), legacyOverseasDNSGroupV1()},
+		}
+		cfg.UpgradeLegacyTemplateConfig(version)
+		want := legacyStandardRulesV4()
+		if version == 5 {
+			want = standardRules()
+		}
+		if !slices.Equal(cfg.Rules, want) || cfg.BaseConfig != DefaultBaseConfig ||
+			len(cfg.Groups) != 2 || !isLegacyOverseasDNSGroup(cfg.Groups[1]) {
+			t.Fatalf("v%d unexpected migration of explicit settings: %+v", version, cfg)
+		}
 	}
 }
 

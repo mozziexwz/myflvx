@@ -328,6 +328,35 @@ const claudeASNRule = "IP-ASN,399358," + groupAI + ",no-resolve"
 
 var legacyStandardRulesV3 = slices.Concat(claudeRulesV2, []string{claudeASNRule}, legacyStandardRules)
 
+var openAIRules = []string{
+	"DOMAIN-SUFFIX,openai.com," + groupAI,
+	"DOMAIN-SUFFIX,chatgpt.com," + groupAI,
+	"DOMAIN-SUFFIX,oaistatic.com," + groupAI,
+	"DOMAIN-SUFFIX,oaiusercontent.com," + groupAI,
+}
+
+var googleAIRules = []string{
+	"DOMAIN,aiplatform.googleapis.com," + groupAI,
+	"DOMAIN,webchannel-robinfrontend-pa.googleapis.com," + groupAI,
+	"DOMAIN,optimizationguide-pa.googleapis.com," + groupAI,
+	"DOMAIN,ai.google.dev," + groupAI,
+	"DOMAIN-SUFFIX,gemini.google.com," + groupAI,
+	"DOMAIN-SUFFIX,aistudio.google.com," + groupAI,
+	"DOMAIN-SUFFIX,generativelanguage.googleapis.com," + groupAI,
+}
+
+var antigravityRules = []string{
+	"DOMAIN-SUFFIX,antigravity.google," + groupAI,
+	"DOMAIN-SUFFIX,antigravity-unleash.goog," + groupAI,
+	"DOMAIN,antigravity.googleapis.com," + groupAI,
+	"DOMAIN,antigravity-pa.googleapis.com," + groupAI,
+	"DOMAIN,cloudcode-pa.googleapis.com," + groupAI,
+	"DOMAIN,daily-cloudcode-pa.googleapis.com," + groupAI,
+	"DOMAIN,daily-cloudcode-pa.sandbox.googleapis.com," + groupAI,
+	"DOMAIN,autopush-cloudcode-pa.sandbox.googleapis.com," + groupAI,
+	"DOMAIN,cloudaicompanion.googleapis.com," + groupAI,
+}
+
 var privateDirectRules = []string{
 	"DOMAIN-SUFFIX,lan,DIRECT",
 	"DOMAIN-SUFFIX,local,DIRECT",
@@ -337,7 +366,7 @@ var privateDirectRules = []string{
 	"GEOIP,private,DIRECT,no-resolve",
 }
 
-func claudeUDPRejectRule(rules []string) string {
+func aiUDPRejectRule(rules []string) string {
 	matchers := make([]string, 0, len(rules))
 	for _, rule := range rules {
 		// Logical subrules retain no-resolve and omit the standalone target.
@@ -347,10 +376,20 @@ func claudeUDPRejectRule(rules []string) string {
 	return "AND,((NETWORK,UDP),(OR,(" + strings.Join(matchers, ",") + "))),REJECT"
 }
 
+// Versions 4 and 5 shared the same Claude-only explicit rules and UDP guard.
+func legacyStandardRulesV4() []string {
+	return standardRulesWithAI(slices.Concat(claudeRulesV2, []string{claudeASNRule}))
+}
+
 func standardRules() []string {
-	claudeRules := slices.Concat(claudeRulesV2, []string{claudeASNRule})
-	return slices.Concat(claudeRules, []string{
-		claudeUDPRejectRule(claudeRules),
+	explicitAIRules := slices.Concat(claudeRulesV2, []string{claudeASNRule}, openAIRules, googleAIRules, antigravityRules)
+	return standardRulesWithAI(explicitAIRules)
+}
+
+// Keep the common tail stable for exact matching of saved v4/v5 defaults.
+func standardRulesWithAI(explicitAIRules []string) []string {
+	return slices.Concat(explicitAIRules, []string{
+		aiUDPRejectRule(explicitAIRules),
 		"GEOSITE,category-ads-all,🛑 广告拦截",
 	}, privateDirectRules, []string{
 		"GEOSITE,category-ai-!cn," + groupAI,
@@ -380,31 +419,30 @@ func (cfg *GeneratorConfig) UpgradeLegacyTemplateRules(version int) {
 
 // UpgradeLegacyTemplateConfig migrates stored defaults without replacing customized settings.
 func (cfg *GeneratorConfig) UpgradeLegacyTemplateConfig(version int) {
-	if version >= 5 {
+	if version >= 6 {
 		return
 	}
-	if usesDefaultBaseConfig(cfg.BaseConfig) {
-		cfg.BaseConfig = ""
-	}
-	for i := range cfg.Groups {
-		if isLegacyOverseasDNSGroup(cfg.Groups[i]) {
-			cfg.Groups[i] = overseasDNSGroup()
+	if version < 5 {
+		if usesDefaultBaseConfig(cfg.BaseConfig) {
+			cfg.BaseConfig = ""
 		}
-	}
-	if version >= 4 {
-		return
+		for i := range cfg.Groups {
+			if isLegacyOverseasDNSGroup(cfg.Groups[i]) {
+				cfg.Groups[i] = overseasDNSGroup()
+			}
+		}
 	}
 	if cfg.Template == "" || cfg.Template == "standard" {
 		cfg.upgradeLegacyStandard(version)
 	}
-	if len(cfg.Groups) > 0 && cfg.BaseConfig == "" && groupIndex(cfg.Groups, groupOverseasDNS) < 0 {
+	if version < 4 && len(cfg.Groups) > 0 && cfg.BaseConfig == "" && groupIndex(cfg.Groups, groupOverseasDNS) < 0 {
 		cfg.Groups = append(cfg.Groups, overseasDNSGroup())
 	}
 }
 
 func (cfg *GeneratorConfig) upgradeLegacyStandard(version int) {
 	ai := groupIndex(cfg.Groups, groupAI)
-	if ai >= 0 && matchesAIGroup(cfg.Groups[ai], []string{groupSelect, groupAuto}) {
+	if version < 4 && ai >= 0 && matchesAIGroup(cfg.Groups[ai], []string{groupSelect, groupAuto}) {
 		cfg.Groups[ai].Proxies = nil
 	}
 
@@ -416,6 +454,8 @@ func (cfg *GeneratorConfig) upgradeLegacyStandard(version int) {
 		previousRules = slices.Concat(claudeRulesV2, legacyStandardRules)
 	case 3:
 		previousRules = legacyStandardRulesV3
+	case 4, 5:
+		previousRules = legacyStandardRulesV4()
 	default:
 		return
 	}
@@ -423,7 +463,7 @@ func (cfg *GeneratorConfig) upgradeLegacyStandard(version int) {
 		return
 	}
 	cfg.Rules = standardRules()
-	if len(cfg.Groups) == 0 || groupIndex(cfg.Groups, groupRFCEmby) >= 0 {
+	if version >= 4 || len(cfg.Groups) == 0 || groupIndex(cfg.Groups, groupRFCEmby) >= 0 {
 		return
 	}
 	members := make([]string, 0, 3)
@@ -493,7 +533,7 @@ func Templates() []Template {
 		{
 			ID:          "standard",
 			Name:        "常用分流",
-			Description: "AI（含 Claude Code）、YouTube、流媒体、RFC-EMBY、Telegram、Google、GitHub、微软、苹果分流，广告拦截",
+			Description: "AI（含 Claude / OpenAI / Google AI / Antigravity）、YouTube、流媒体、RFC-EMBY、Telegram、Google、GitHub、微软、苹果分流，广告拦截",
 			BaseConfig:  DefaultBaseConfig,
 			Groups: []ProxyGroupSpec{
 				selectGroup(groupSelect, []string{groupAuto, groupFallback, "DIRECT"}, true),
