@@ -145,6 +145,9 @@ func (h *Handler) proxyNodeViews(nodes []model.ProxyNode) []proxyNodeView {
 			if name, ok := forwardNames[n.ForwardID]; ok {
 				v.ForwardName = name
 				v.RelayStatus = "ok"
+				if n.Config == "" {
+					v.RelayStatus = "entry_unavailable"
+				}
 			} else {
 				v.RelayStatus = "forward_missing"
 			}
@@ -287,6 +290,17 @@ func (h *Handler) proxyNodeUpdate(w http.ResponseWriter, r *http.Request) {
 		// fields and the connect address override are editable.
 		if req.RelayHost != nil {
 			node.RelayHost = strings.Trim(strings.TrimSpace(*req.RelayHost), "[]")
+			if node.RelayHost != "" {
+				forward, err := h.repo.GetForwardBrief(node.ForwardID)
+				if err != nil || forward == nil || forward.UserID != userID {
+					response.WriteJSON(w, response.ErrDefault("中转绑定转发不可用"))
+					return
+				}
+				if err := h.validateRelayHost(forward.TunnelID, node.RelayHost); err != nil {
+					response.WriteJSON(w, response.ErrDefault(err.Error()))
+					return
+				}
+			}
 		}
 		p, err := proxyFromNode(*node)
 		if err != nil {

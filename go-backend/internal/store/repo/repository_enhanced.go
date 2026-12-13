@@ -4,7 +4,6 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"strings"
 
 	"go-backend/internal/store/model"
 
@@ -433,54 +432,20 @@ func (r *Repository) DeleteProxyDeploy(id int64) error {
 
 // ForwardEntryEndpoint is one entry (listen address) of a forward.
 type ForwardEntryEndpoint struct {
-	NodeID   int64  `json:"nodeId"`
-	NodeName string `json:"nodeName"`
-	Host     string `json:"host"`
-	Port     int    `json:"port"`
+	TunnelListenFamily string `json:"-"`
+	NodeID             int64  `json:"nodeId"`
+	NodeName           string `json:"nodeName"`
+	Host               string `json:"host"`
+	Port               int    `json:"port"`
 }
 
-// ListForwardEntryEndpoints returns the client-facing entry addresses of a
-// forward, using the same rule as the forward list (listen IP, else the
-// entry node's address).
+// ListForwardEntryEndpoints uses the same filtered host/port pairs as the dashboard.
 func (r *Repository) ListForwardEntryEndpoints(forwardID int64) ([]ForwardEntryEndpoint, error) {
 	if r == nil || r.db == nil {
 		return nil, errors.New("repository not initialized")
 	}
-	type row struct {
-		NodeID   int64
-		NodeName sql.NullString
-		Port     int
-		InIP     sql.NullString
-		ServerIP sql.NullString
-	}
-	var rows []row
-	err := r.db.Model(&model.ForwardPort{}).
-		Select("forward_port.node_id, node.name AS node_name, forward_port.port, forward_port.in_ip, node.server_ip").
-		Joins("LEFT JOIN node ON node.id = forward_port.node_id").
-		Where("forward_port.forward_id = ?", forwardID).
-		Order("forward_port.id ASC").
-		Find(&rows).Error
-	if err != nil {
-		return nil, err
-	}
-	out := make([]ForwardEntryEndpoint, 0, len(rows))
-	for _, item := range rows {
-		host := ""
-		if item.InIP.Valid {
-			for _, candidate := range strings.Split(item.InIP.String, ",") {
-				candidate = strings.Trim(strings.TrimSpace(candidate), "[]")
-				if candidate != "" && candidate != "0.0.0.0" && candidate != "::" {
-					host = candidate
-					break
-				}
-			}
-		}
-		if host == "" && item.ServerIP.Valid {
-			host = strings.Trim(strings.TrimSpace(item.ServerIP.String), "[]")
-		}
-		out = append(out, ForwardEntryEndpoint{NodeID: item.NodeID, NodeName: item.NodeName.String, Host: host, Port: item.Port})
-	}
-	return out, nil
+	entries, _, err := forwardIngress(r.db, forwardID)
+	return entries, err
 }
 
 // FindLatestForwardID finds the forward just created through the regular

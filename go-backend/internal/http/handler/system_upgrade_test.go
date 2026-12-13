@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -217,6 +218,21 @@ func TestUpdateEnvVersionAcceptsVersionLabels(t *testing.T) {
 	}
 }
 
+// Windows os.Stat exposes only the read-only bit, not Unix ownership bits.
+// Check the actual fixture mode before and after the operation on every OS.
+func originalEnvMode(t *testing.T, path string) os.FileMode {
+	t.Helper()
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mode := info.Mode().Perm()
+	if runtime.GOOS != "windows" && mode != 0o600 {
+		t.Fatalf("initial mode = %o, want 0600", mode)
+	}
+	return mode
+}
+
 func TestUpdateEnvVersionPreservesFileMode(t *testing.T) {
 	dir := t.TempDir()
 	envPath := filepath.Join(dir, ".env")
@@ -224,6 +240,7 @@ func TestUpdateEnvVersionPreservesFileMode(t *testing.T) {
 		t.Fatalf("WriteFile() error = %v", err)
 	}
 
+	want := originalEnvMode(t, envPath)
 	exec := &systemUpgradeExecutor{deployDir: dir, backendContainer: "flux-panel-backend"}
 	if err := exec.updateEnvVersion(envPath, "2.1.9"); err != nil {
 		t.Fatalf("updateEnvVersion() error = %v", err)
@@ -233,8 +250,8 @@ func TestUpdateEnvVersionPreservesFileMode(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Stat() error = %v", err)
 	}
-	if got := info.Mode().Perm(); got != 0o600 {
-		t.Fatalf("env mode = %o, want 0600", got)
+	if got := info.Mode().Perm(); got != want {
+		t.Fatalf("env mode = %o, want %o", got, want)
 	}
 }
 
@@ -388,6 +405,7 @@ func TestRestoreBackupPreservesOriginalFileMode(t *testing.T) {
 		t.Fatalf("WriteFile() error = %v", err)
 	}
 
+	want := originalEnvMode(t, path)
 	exec := &systemUpgradeExecutor{deployDir: dir, backendContainer: "flux-panel-backend"}
 	if _, err := exec.backupFile(path); err != nil {
 		t.Fatalf("backupFile() error = %v", err)
@@ -403,8 +421,8 @@ func TestRestoreBackupPreservesOriginalFileMode(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Stat() error = %v", err)
 	}
-	if got := info.Mode().Perm(); got != 0o600 {
-		t.Fatalf("restored mode = %o, want 0600", got)
+	if got := info.Mode().Perm(); got != want {
+		t.Fatalf("restored mode = %o, want %o", got, want)
 	}
 }
 

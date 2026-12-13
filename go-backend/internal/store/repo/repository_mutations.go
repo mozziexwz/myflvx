@@ -331,9 +331,12 @@ func (r *Repository) UpdateNode(id int64, name, serverIP string, serverIPV4, ser
 	if strings.TrimSpace(forwardMode) != "" {
 		updates["forward_mode"] = defaultNodeForwardMode(forwardMode)
 	}
-	return r.db.Model(&model.Node{}).
-		Where("id = ?", id).
-		Updates(updates).Error
+	return r.db.Transaction(func(tx *gorm.DB) error {
+		if err := tx.Model(&model.Node{}).Where("id = ?", id).Updates(updates).Error; err != nil {
+			return err
+		}
+		return r.RefreshAutoTunnelInIPsForNodeTx(tx, id)
+	})
 }
 
 func defaultNodeForwardMode(mode string) string {
@@ -464,19 +467,19 @@ func (r *Repository) UpdateTunnelOrder(tunnelID int64, inx int, now int64) {
 		Updates(map[string]interface{}{"inx": inx, "updated_time": now}).Error
 }
 
-func (r *Repository) UpdateTunnelTx(tx *gorm.DB, tunnelID int64, name string, typeVal int, flow int64, trafficRatio float64, status int, inIP, ipPreference string, protocol string, probeTargetHost string, probeTargetPort int, now int64) error {
+func (r *Repository) UpdateTunnelTx(tx *gorm.DB, tunnelID int64, name string, typeVal int, flow int64, trafficRatio float64, status int, inIP, inIPMode, listenFamily, ipPreference string, protocol string, probeTargetHost string, probeTargetPort int, now int64) error {
 	if tx == nil {
 		return errors.New("database unavailable")
 	}
 	return tx.Model(&model.Tunnel{}).
 		Where("id = ?", tunnelID).
 		Updates(map[string]interface{}{
-			"name":              name,
-			"type":              typeVal,
-			"flow":              flow,
-			"traffic_ratio":     trafficRatio,
-			"status":            status,
-			"in_ip":             nullStringFromInterface(inIP),
+			"name":          name,
+			"type":          typeVal,
+			"flow":          flow,
+			"traffic_ratio": trafficRatio,
+			"status":        status,
+			"in_ip":         nullStringFromInterface(inIP), "in_ip_mode": inIPMode, "listen_family": listenFamily,
 			"ip_preference":     ipPreference,
 			"protocol":          protocol,
 			"probe_target_host": probeTargetHost,
@@ -1411,18 +1414,18 @@ func (r *Repository) BatchUpdateForwardStatus(ids []int64, status int) (int, int
 	return s, f
 }
 
-func (r *Repository) CreateTunnelTx(tx *gorm.DB, name string, trafficRatio float64, typeVal int, flow int64, now int64, status int, inIP interface{}, inx int, ipPreference string, probeTargetHost string, probeTargetPort int) (int64, error) {
+func (r *Repository) CreateTunnelTx(tx *gorm.DB, name string, trafficRatio float64, typeVal int, flow int64, now int64, status int, inIP interface{}, inx int, inIPMode, listenFamily, ipPreference string, probeTargetHost string, probeTargetPort int) (int64, error) {
 	inIPVal := nullStringFromInterface(inIP)
 	tunnel := model.Tunnel{
-		Name:            name,
-		TrafficRatio:    trafficRatio,
-		Type:            typeVal,
-		Protocol:        "tls",
-		Flow:            flow,
-		CreatedTime:     now,
-		UpdatedTime:     now,
-		Status:          status,
-		InIP:            inIPVal,
+		Name:         name,
+		TrafficRatio: trafficRatio,
+		Type:         typeVal,
+		Protocol:     "tls",
+		Flow:         flow,
+		CreatedTime:  now,
+		UpdatedTime:  now,
+		Status:       status,
+		InIP:         inIPVal, InIPMode: inIPMode, ListenFamily: listenFamily,
 		Inx:             inx,
 		IPPreference:    ipPreference,
 		ProbeTargetHost: probeTargetHost,

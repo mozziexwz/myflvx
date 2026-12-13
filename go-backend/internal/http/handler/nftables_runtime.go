@@ -87,6 +87,9 @@ func (h *Handler) validateNftablesForwardRequest(tunnel *tunnelRecord, remoteAdd
 	if net.ParseIP(strings.Trim(strings.TrimSpace(target.Host), "[]")) == nil {
 		return errors.New("nftables 节点仅支持 IP 目标地址")
 	}
+	if family := tunnel.ListenFamily; (family == "v4" || family == "v6") && repo.IPFamily(target.Host) != family {
+		return fmt.Errorf("nftables 仅 IPv%s 隧道不支持该目标协议族", strings.TrimPrefix(family, "v"))
+	}
 	return nil
 }
 
@@ -192,7 +195,14 @@ func (h *Handler) buildNftablesNodePlan(nodeID int64, excludedForwardIDs ...int6
 			if err != nil {
 				return runtimenft.NodePlan{}, nil, err
 			}
-			plan.Rules = append(plan.Rules, runtimenft.Rule{
+			family := ""
+			switch tunnel.ListenFamily {
+			case "v4":
+				family = "ipv4"
+			case "v6":
+				family = "ipv6"
+			}
+			plan.Rules = append(plan.Rules, runtimenft.Rule{IngressFamily: family,
 				ForwardID:  forward.ID,
 				InPort:     fp.Port,
 				BindIP:     strings.TrimSpace(fp.InIP),

@@ -19,12 +19,13 @@ type Target struct {
 }
 
 type Rule struct {
-	ForwardID  int64
-	InPort     int
-	BindIP     string
-	TargetHost string
-	TargetPort int
-	Protocols  []string
+	IngressFamily string
+	ForwardID     int64
+	InPort        int
+	BindIP        string
+	TargetHost    string
+	TargetPort    int
+	Protocols     []string
 }
 
 type NodePlan struct {

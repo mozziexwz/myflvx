@@ -13,10 +13,10 @@ import (
 )
 
 func TestBuildApplyCommandStopsAfterValidationFailure(t *testing.T) {
-	dir := t.TempDir()
+	dir := filepath.ToSlash(t.TempDir())
 	logPath := filepath.Join(dir, "calls.log")
 	applyMarker := filepath.Join(dir, "applied")
-	nftPath := filepath.Join(dir, "nft")
+	nftPath := filepath.ToSlash(filepath.Join(dir, "nft"))
 	fake := `#!/bin/sh
 echo "$*" >> "` + logPath + `"
 if [ "$1" = "list" ]; then
@@ -49,9 +49,9 @@ touch "` + applyMarker + `"
 }
 
 func TestBuildCapabilityCheckCommandValidatesRenderedRulesWithoutApplying(t *testing.T) {
-	dir := t.TempDir()
+	dir := filepath.ToSlash(t.TempDir())
 	logPath := filepath.Join(dir, "calls.log")
-	nftPath := filepath.Join(dir, "nft")
+	nftPath := filepath.ToSlash(filepath.Join(dir, "nft"))
 	fake := `#!/bin/sh
 echo "$*" >> "` + logPath + `"
 if [ "$1" = "--version" ] || [ "$1" = "-c" ]; then
@@ -81,9 +81,9 @@ exit 1
 }
 
 func TestBuildApplyCommandUsesAtomicReplacementBatch(t *testing.T) {
-	dir := t.TempDir()
+	dir := filepath.ToSlash(t.TempDir())
 	batchPath := filepath.Join(dir, "batch.nft")
-	nftPath := filepath.Join(dir, "nft")
+	nftPath := filepath.ToSlash(filepath.Join(dir, "nft"))
 	fake := `#!/bin/sh
 if [ "$1" = "list" ]; then
   exit 0

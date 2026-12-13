@@ -42,6 +42,11 @@ func captureStdout(t *testing.T, fn func()) string {
 
 func TestBuildWebSocketCandidatesSecureFirst(t *testing.T) {
 	candidates := buildWebSocketCandidates("panel.example.com:443", "abc", "2.0.2", 1, 0, 1, "")
+	for _, candidate := range candidates {
+		if !strings.HasSuffix(candidate, "&caps=ipv6only") {
+			t.Fatalf("missing listener capability in %q", candidate)
+		}
+	}
 
 	if len(candidates) != 2 {
 		t.Fatalf("expected 2 candidates, got %d", len(candidates))
@@ -219,16 +224,7 @@ func TestStartWebSocketReporterWithConfigPreservesProtocolDefaultsWithoutConfigF
 	origDial := wsDial
 	defer func() { wsDial = origDial }()
 
-	origWD, err := os.Getwd()
-	if err != nil {
-		t.Fatalf("get working directory: %v", err)
-	}
-	t.Cleanup(func() {
-		_ = os.Chdir(origWD)
-	})
-	if err := os.Chdir(t.TempDir()); err != nil {
-		t.Fatalf("change working directory: %v", err)
-	}
+	t.Chdir(t.TempDir())
 
 	urls := make(chan string, 1)
 	wsDial = func(_ *websocket.Dialer, rawURL string) (*websocket.Conn, *http.Response, error) {

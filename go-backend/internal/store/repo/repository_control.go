@@ -229,7 +229,7 @@ func nodeRecordFromModel(n *model.Node) *model.NodeRecord {
 	if n == nil {
 		return nil
 	}
-	rec := &model.NodeRecord{
+	rec := &model.NodeRecord{Capabilities: n.Capabilities,
 		ID:            n.ID,
 		Name:          n.Name,
 		ServerIP:      n.ServerIP,

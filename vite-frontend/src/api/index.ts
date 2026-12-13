@@ -22,6 +22,7 @@ import type {
   UserMutationPayload,
   NodeMutationPayload,
   TunnelMutationPayload,
+  TunnelMutationResult,
   UserQuotaResetPayload,
   UserTunnelAssignPayload,
   UserTunnelListQuery,
@@ -128,13 +129,13 @@ export const rollbackNode = (id: number) =>
 
 // 隧道CRUD操作 - 全部使用POST请求
 export const createTunnel = (data: TunnelMutationPayload) =>
-  Network.post("/tunnel/create", data);
+  Network.post<TunnelMutationResult>("/tunnel/create", data);
 export const getTunnelList = () =>
   Network.post<TunnelApiItem[]>("/tunnel/list");
 export const getTunnelById = (id: number) =>
   Network.post<TunnelApiItem>("/tunnel/get", { id });
 export const updateTunnel = (data: TunnelMutationPayload) =>
-  Network.post("/tunnel/update", data, { timeout: 120_000 });
+  Network.post<TunnelMutationResult>("/tunnel/update", data, { timeout: 120_000 });
 export const deleteTunnel = (id: number) =>
   Network.post("/tunnel/delete", { id });
 export const previewTunnelDelete = (id: number) =>

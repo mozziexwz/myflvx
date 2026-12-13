@@ -67,6 +67,7 @@ type ForwardPort struct {
 func (ForwardPort) TableName() string { return "forward_port" }
 
 type Node struct {
+	Capabilities            string         `gorm:"column:capabilities;type:varchar(255);not null;default:''"`
 	ID                      int64          `gorm:"primaryKey;autoIncrement"`
 	Name                    string         `gorm:"type:varchar(100);not null"`
 	Remark                  sql.NullString `gorm:"column:remark;type:text"`
@@ -175,6 +176,8 @@ type StatisticsFlow struct {
 func (StatisticsFlow) TableName() string { return "statistics_flow" }
 
 type Tunnel struct {
+	InIPMode        string         `gorm:"column:in_ip_mode;type:varchar(16);not null;default:''"`
+	ListenFamily    string         `gorm:"column:listen_family;type:varchar(16);not null;default:''"`
 	ID              int64          `gorm:"primaryKey;autoIncrement"`
 	Name            string         `gorm:"type:varchar(100);not null"`
 	TrafficRatio    float64        `gorm:"column:traffic_ratio;not null;default:1.0"`
@@ -471,6 +474,8 @@ type NodeBackup struct {
 }
 
 type TunnelBackup struct {
+	InIPMode        string              `json:"inIpMode,omitempty"`
+	ListenFamily    string              `json:"listenFamily,omitempty"`
 	ID              int64               `json:"id"`
 	Name            string              `json:"name"`
 	TrafficRatio    float64             `json:"trafficRatio"`
@@ -523,8 +528,9 @@ type ForwardBackup struct {
 }
 
 type ForwardPortBackup struct {
-	NodeID int64 `json:"nodeId"`
-	Port   int   `json:"port"`
+	InIP   string `json:"inIp,omitempty"`
+	NodeID int64  `json:"nodeId"`
+	Port   int    `json:"port"`
 }
 
 type UserTunnelBackup struct {
@@ -632,6 +638,9 @@ type ForwardRecord struct {
 
 // TunnelRecord is a minimal tunnel view used by control plane.
 type TunnelRecord struct {
+	InIP            string
+	InIPMode        string
+	ListenFamily    string
 	ID              int64
 	Type            int
 	Status          int
@@ -664,6 +673,7 @@ type ForwardPortRecord struct {
 
 // NodeRecord is a node view used by control plane.
 type NodeRecord struct {
+	Capabilities  string
 	ID            int64
 	Name          string
 	ServerIP      string

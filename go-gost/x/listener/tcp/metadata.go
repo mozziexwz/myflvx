@@ -6,10 +6,12 @@ import (
 )
 
 type metadata struct {
-	mptcp bool
+	ipv6Only bool
+	mptcp    bool
 }
 
 func (l *tcpListener) parseMetadata(md md.Metadata) (err error) {
+	l.md.ipv6Only = mdutil.GetBool(md, "ipv6Only")
 	l.md.mptcp = mdutil.GetBool(md, "mptcp")
 
 	return

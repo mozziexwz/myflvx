@@ -61,6 +61,9 @@ func (h *Handler) relayNodesForForward(parent model.ProxyNode, tunnelID, forward
 	if len(picked) == 0 {
 		return nil, fmt.Errorf("转发没有可用的入口（请检查入口节点地址）")
 	}
+	if relayHost != "" && !repo.HostMatchesListenFamily(relayHost, picked[0].TunnelListenFamily) {
+		return nil, fmt.Errorf("中转地址无效或与隧道入口协议栈不符")
+	}
 	parentProxy, err := proxyFromNode(parent)
 	if err != nil {
 		return nil, err
@@ -100,6 +103,20 @@ func (h *Handler) relayNodesForForward(parent model.ProxyNode, tunnelID, forward
 	return nodes, nil
 }
 
+func (h *Handler) validateRelayHost(tunnelID int64, host string) error {
+	if host == "" {
+		return nil
+	}
+	tunnel, err := h.getTunnelRecord(tunnelID)
+	if err != nil {
+		return err
+	}
+	if !repo.HostMatchesListenFamily(host, tunnel.ListenFamily) {
+		return fmt.Errorf("中转地址无效或与隧道入口协议栈不符")
+	}
+	return nil
+}
+
 func (h *Handler) proxyNodeRelayCreate(w http.ResponseWriter, r *http.Request) {
 	var req relayCreateRequest
 	if !decodeEnhancedBody(w, r, &req) {
@@ -129,6 +146,10 @@ func (h *Handler) proxyNodeRelayCreate(w http.ResponseWriter, r *http.Request) {
 	}
 	if parent.Server == "" || parent.Port <= 0 {
 		response.WriteJSON(w, response.ErrDefault("节点缺少地址或端口，无法创建转发"))
+		return
+	}
+	if err := h.validateRelayHost(req.TunnelID, strings.TrimSpace(req.RelayHost)); err != nil {
+		response.WriteJSON(w, response.ErrDefault(err.Error()))
 		return
 	}
 	remoteAddr := proxykit.HostPort(parent.Server, parent.Port)
@@ -278,9 +299,31 @@ func (h *Handler) proxyNodeRelayRefresh(w http.ResponseWriter, r *http.Request) 
 	response.WriteJSON(w, response.OK(h.proxyNodeViews(nodes)))
 }
 
-// refreshRelayNodes re-derives relay nodes from their source node and the
-// current forward entry (port or entry address may have been edited on the
-// forward page) and persists any change. Non-relay nodes pass through.
+func matchRelayEntry(n model.ProxyNode, entries []repo.ForwardEntryEndpoint) *repo.ForwardEntryEndpoint {
+	var first, sameFamily *repo.ForwardEntryEndpoint
+	for i := range entries {
+		e := &entries[i]
+		if e.Port <= 0 || e.Host == "" || (n.RelayEntry != 0 && n.RelayEntry != e.NodeID) {
+			continue
+		}
+		if strings.EqualFold(e.Host, n.Server) {
+			return e
+		}
+		if first == nil {
+			first = e
+		}
+		if sameFamily == nil && repo.IPFamily(e.Host) == repo.IPFamily(n.Server) {
+			sameFamily = e
+		}
+	}
+	if sameFamily != nil {
+		return sameFamily
+	}
+	return first
+}
+
+// An invalid relay remains editable. Never expose its last known endpoint in
+// the response or overwrite its stored config when a lookup temporarily fails.
 func (h *Handler) refreshRelayNodes(_ context.Context, nodes []model.ProxyNode) []model.ProxyNode {
 	parents := map[int64]*model.ProxyNode{}
 	for i := range nodes {
@@ -290,33 +333,34 @@ func (h *Handler) refreshRelayNodes(_ context.Context, nodes []model.ProxyNode) 
 	out := make([]model.ProxyNode, len(nodes))
 	for i, n := range nodes {
 		out[i] = n
-		if n.Source != proxySourceRelay || n.ForwardID <= 0 {
+		if n.Source != proxySourceRelay {
+			continue
+		}
+		out[i].Server, out[i].RelayHost, out[i].RawURL, out[i].Config, out[i].Port = "", "", "", "", 0
+		if n.ForwardID <= 0 {
 			continue
 		}
 		entries, ok := entryCache[n.ForwardID]
 		if !ok {
-			entries, _ = h.repo.ListForwardEntryEndpoints(n.ForwardID)
+			var err error
+			entries, err = h.repo.ListForwardEntryEndpoints(n.ForwardID)
+			if err != nil {
+				entries = nil
+			}
 			entryCache[n.ForwardID] = entries
 		}
-		var entry *repo.ForwardEntryEndpoint
-		for j := range entries {
-			if entries[j].Port <= 0 {
-				continue
-			}
-			if n.RelayEntry == 0 || entries[j].NodeID == n.RelayEntry {
-				entry = &entries[j]
-				break
-			}
-		}
+		entry := matchRelayEntry(n, entries)
 		if entry == nil {
 			continue
 		}
 		host := entry.Host
+		updated := n
 		if n.RelayHost != "" {
-			host = n.RelayHost
-		}
-		if host == "" {
-			continue
+			if repo.HostMatchesListenFamily(n.RelayHost, entry.TunnelListenFamily) {
+				host = n.RelayHost
+			} else {
+				updated.RelayHost = ""
+			}
 		}
 		var base proxykit.Proxy
 		parent := parents[n.ParentID]
@@ -332,11 +376,12 @@ func (h *Handler) refreshRelayNodes(_ context.Context, nodes []model.ProxyNode) 
 		if base == nil {
 			continue
 		}
-		updated := n
+		updated.RawURL = ""
 		if err := applyProxyToNode(&updated, proxykit.WithEndpoint(base, n.Name, host, entry.Port)); err != nil {
 			continue
 		}
-		if updated.Config != n.Config || updated.Server != n.Server || updated.Port != n.Port || updated.Protocol != n.Protocol {
+		out[i] = updated
+		if updated.RelayHost != n.RelayHost || updated.RawURL != n.RawURL || updated.Config != n.Config || updated.Server != n.Server || updated.Port != n.Port || updated.Protocol != n.Protocol {
 			updated.UpdatedTime = time.Now().UnixMilli()
 			if err := h.repo.SaveProxyNode(&updated); err == nil {
 				out[i] = updated

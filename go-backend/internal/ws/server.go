@@ -36,10 +36,11 @@ type connWrap struct {
 }
 
 type nodeSession struct {
-	nodeID int64
-	secret string
-	conn   *connWrap
-	crypto *security.AESCrypto // 缓存的 AES 加密器，避免每条消息重建
+	capabilities string
+	nodeID       int64
+	secret       string
+	conn         *connWrap
+	crypto       *security.AESCrypto // 缓存的 AES 加密器，避免每条消息重建
 }
 
 type adminSession struct {
@@ -81,19 +82,20 @@ type CommandResult struct {
 }
 
 type Server struct {
-	repo         *repo.Repository
-	jwtSecret    string
-	upgrader     websocket.Upgrader
-	onNodeOnline func(nodeID int64)
-	onNodeMetric func(nodeID int64, info SystemInfo)
+	repo             *repo.Repository
+	jwtSecret        string
+	upgrader         websocket.Upgrader
+	onNodeOnline     func(nodeID int64)
+	onNodeMetric     func(nodeID int64, info SystemInfo)
 	getUserAuthState func(userID int64) (*auth.UserAuthState, error)
 
-	mu      sync.RWMutex
-	admins   map[*adminSession]struct{}
-	monitors map[*monitorSession]struct{}
-	nodes    map[int64]*nodeSession
-	byConn   map[*websocket.Conn]*nodeSession
-	pending  map[string]pendingRequest
+	mu              sync.RWMutex
+	admins          map[*adminSession]struct{}
+	monitors        map[*monitorSession]struct{}
+	nodes           map[int64]*nodeSession
+	byConn          map[*websocket.Conn]*nodeSession
+	pending         map[string]pendingRequest
+	lastRequestTime int64
 }
 
 type SystemInfo struct {
@@ -269,6 +271,16 @@ func (s *Server) handleMonitor(w http.ResponseWriter, r *http.Request, userID in
 	}
 }
 
+func (s *Server) NodeHasCapability(nodeID int64, capability string) (online, supported bool) {
+	if s == nil {
+		return false, false
+	}
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	ns := s.nodes[nodeID]
+	return ns != nil, ns != nil && repo.NodeSupportsCapability(ns.capabilities, capability)
+}
+
 func (s *Server) handleNode(w http.ResponseWriter, r *http.Request, nodeID int64, secret string) {
 	conn, err := s.upgrader.Upgrade(w, r, nil)
 	if err != nil {
@@ -297,12 +309,18 @@ func (s *Server) handleNode(w http.ResponseWriter, r *http.Request, nodeID int64
 	if strings.TrimSpace(secret) != "" {
 		nodeCrypto, _ = security.NewAESCrypto(secret)
 	}
-	ns := &nodeSession{nodeID: nodeID, secret: secret, conn: cw, crypto: nodeCrypto}
+	caps := strings.ToLower(strings.TrimSpace(r.URL.Query().Get("caps")))
+	if len(caps) > 255 {
+		caps = ""
+	}
+	ns := &nodeSession{capabilities: caps, nodeID: nodeID, secret: secret, conn: cw, crypto: nodeCrypto}
 	s.nodes[nodeID] = ns
 	s.byConn[conn] = ns
 	s.mu.Unlock()
 
-	_ = s.repo.UpdateNodeOnline(nodeID, 1, version, httpVal, tlsVal, socksVal)
+	if err := s.repo.UpdateNodeOnline(nodeID, 1, version, httpVal, tlsVal, socksVal, caps); err != nil {
+		log.Printf("update online node %d: %v", nodeID, err)
+	}
 	s.broadcastStatus(nodeID, 1)
 
 	s.mu.RLock()
@@ -451,10 +469,22 @@ func (s *Server) SendCommand(nodeID int64, cmdType string, data interface{}, tim
 		return CommandResult{}, errors.New("节点不在线")
 	}
 
-	requestID := fmt.Sprintf("%d_%d", nodeID, time.Now().UnixNano())
+	// Check the session actually receiving the config, including reconnects to an older agent.
+	if services, ok := data.([]map[string]any); ok && (cmdType == "UpdateService" || cmdType == "AddService") {
+		for _, svc := range services {
+			listener, _ := svc["listener"].(map[string]any)
+			md, _ := listener["metadata"].(map[string]any)
+			if md["ipv6Only"] == true && !repo.NodeSupportsCapability(ns.capabilities, "ipv6only") {
+				return CommandResult{}, errors.New("当前 Agent 不支持仅 IPv6 监听，请升级后重试")
+			}
+		}
+	}
 	ch := make(chan CommandResult, 1)
 
 	s.mu.Lock()
+	// Concurrent reconnect and policy updates may observe the same clock tick.
+	s.lastRequestTime = max(s.lastRequestTime+1, time.Now().UnixNano())
+	requestID := fmt.Sprintf("%d_%d", nodeID, s.lastRequestTime)
 	s.pending[requestID] = pendingRequest{nodeID: nodeID, ch: ch}
 	s.mu.Unlock()
 

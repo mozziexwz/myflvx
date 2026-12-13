@@ -418,7 +418,7 @@ func prepareSQLiteLegacyColumns(db *gorm.DB) error {
 	m := db.Migrator()
 
 	if m.HasTable(&model.Node{}) {
-		for _, field := range []string{"ServerIPV4", "ServerIPV6", "ExtraIPs", "TCPListenAddr", "UDPListenAddr", "Inx", "IsRemote", "RemoteURL", "RemoteToken", "RemoteConfig", "Remark", "ExpiryTime", "RenewalCycle", "ExpiryReminderDismissed"} {
+		for _, field := range []string{"Capabilities", "ServerIPV4", "ServerIPV6", "ExtraIPs", "TCPListenAddr", "UDPListenAddr", "Inx", "IsRemote", "RemoteURL", "RemoteToken", "RemoteConfig", "Remark", "ExpiryTime", "RenewalCycle", "ExpiryReminderDismissed"} {
 			if m.HasColumn(&model.Node{}, field) {
 				continue
 			}
@@ -429,7 +429,7 @@ func prepareSQLiteLegacyColumns(db *gorm.DB) error {
 	}
 
 	if m.HasTable(&model.Tunnel{}) {
-		for _, field := range []string{"Inx", "IPPreference", "ProbeTargetHost", "ProbeTargetPort"} {
+		for _, field := range []string{"InIPMode", "ListenFamily", "Inx", "IPPreference", "ProbeTargetHost", "ProbeTargetPort"} {
 			if m.HasColumn(&model.Tunnel{}, field) {
 				continue
 			}
@@ -730,7 +730,7 @@ func (r *Repository) GetUserPackageForwards(userID int64) ([]model.UserForwardDe
 
 	items := make([]model.UserForwardDetail, 0, len(rows))
 	for _, row := range rows {
-		inIP, inPort, err := resolveForwardIngress(r.db, row.ID, row.TunnelID)
+		inIP, inPort, err := resolveForwardIngress(r.db, row.ID)
 		if err != nil {
 			return nil, err
 		}
@@ -805,12 +805,12 @@ func (r *Repository) GetNodeByID(id int64) (*model.Node, error) {
 	return &n, nil
 }
 
-func (r *Repository) UpdateNodeOnline(nodeID int64, status int, version string, httpVal, tlsVal, socksVal int) error {
+func (r *Repository) UpdateNodeOnline(nodeID int64, status int, version string, httpVal, tlsVal, socksVal int, capabilities string) error {
 	if r == nil || r.db == nil {
 		return errors.New("repository not initialized")
 	}
 	return r.db.Model(&model.Node{}).Where("id = ?", nodeID).Updates(map[string]interface{}{
-		"status": status, "version": version, "http": httpVal, "tls": tlsVal,
+		"capabilities": capabilities, "status": status, "version": version, "http": httpVal, "tls": tlsVal,
 		"socks": socksVal, "updated_time": unixMilliNow(),
 	}).Error
 }
@@ -898,6 +898,7 @@ func (r *Repository) ListNodes() ([]map[string]interface{}, error) {
 			"expiryTime":   nullableInt64(n.ExpiryTime),
 			"renewalCycle": nullableString(n.RenewalCycle),
 			"ip":           n.ServerIP, "serverIp": n.ServerIP,
+			"capabilities": n.Capabilities, "supportsIpv6Only": NodeSupportsCapability(n.Capabilities, "ipv6only"),
 			"serverIpV4":    nullableString(n.ServerIPV4),
 			"serverIpV6":    nullableString(n.ServerIPV6),
 			"extraIPs":      nullableString(n.ExtraIPs),
@@ -1023,7 +1024,7 @@ func (r *Repository) ListForwards() ([]map[string]interface{}, error) {
 	items := make([]map[string]interface{}, 0, len(rows))
 	for _, row := range rows {
 		proxyProtocolReceive, proxyProtocolSend := normalizeForwardProxyProtocol(row.ProxyProtocol, row.ProxyProtocolReceive, row.ProxyProtocolSend)
-		inIP, inPort, err := resolveForwardIngress(r.db, row.ID, row.TunnelID)
+		inIP, inPort, err := resolveForwardIngress(r.db, row.ID)
 		if err != nil {
 			return nil, err
 		}
@@ -1261,11 +1262,23 @@ func (r *Repository) ListTunnels() ([]map[string]interface{}, error) {
 	orderedIDs := make([]int64, 0, len(tunnels))
 
 	for _, t := range tunnels {
+		// A restored snapshot may contain stale addresses. Derive automatic
+		// entries from the same node data used by the forwarding endpoints.
+		var inIP any
+		if t.InIPMode == "custom" {
+			inIP = nullableString(t.InIP)
+			if policyDefault(t.ListenFamily) != "auto" {
+				hosts, _ := ParseCustomTunnelInIPs(t.InIP.String, t.ListenFamily)
+				inIP = strings.Join(hosts, ",")
+			}
+		}
 		tunnelMap[t.ID] = map[string]interface{}{
 			"id": t.ID, "inx": t.Inx, "name": t.Name,
 			"type": t.Type, "flow": t.Flow, "trafficRatio": t.TrafficRatio,
 			"status": t.Status, "createdTime": t.CreatedTime,
-			"inIp":            nullableString(t.InIP),
+			"inIp":            inIP,
+			"inIpMode":        policyDefault(t.InIPMode),
+			"listenFamily":    policyDefault(t.ListenFamily),
 			"ipPreference":    t.IPPreference,
 			"probeTargetHost": t.ProbeTargetHost,
 			"probeTargetPort": t.ProbeTargetPort,
@@ -1276,13 +1289,13 @@ func (r *Repository) ListTunnels() ([]map[string]interface{}, error) {
 		orderedIDs = append(orderedIDs, t.ID)
 	}
 
-	// Build node IP map
-	nodeIPMap := map[int64]string{}
+	nodeIPMap := map[int64]model.Node{}
 	var nodeList []model.Node
-	if err := r.db.Select("id, server_ip").Find(&nodeList).Error; err == nil {
-		for _, n := range nodeList {
-			nodeIPMap[n.ID] = n.ServerIP
-		}
+	if err := r.db.Select("id,server_ip,server_ip_v4,server_ip_v6").Find(&nodeList).Error; err != nil {
+		return nil, err
+	}
+	for _, n := range nodeList {
+		nodeIPMap[n.ID] = n
 	}
 
 	// Load chain tunnels
@@ -1326,8 +1339,8 @@ func (r *Repository) ListTunnels() ([]map[string]interface{}, error) {
 		switch chainTypeInt {
 		case 1:
 			t["inNodeId"] = append(t["inNodeId"].([]map[string]interface{}), nodeObj)
-			if ip, ok := nodeIPMap[c.NodeID]; ok && ip != "" {
-				inNodeIPs[c.TunnelID] = append(inNodeIPs[c.TunnelID], ip)
+			if node, ok := nodeIPMap[c.NodeID]; ok && t["inIpMode"] == "auto" {
+				inNodeIPs[c.TunnelID] = append(inNodeIPs[c.TunnelID], ResolveNodeIngressHosts("auto", t["listenFamily"].(string), "", node.ServerIP, node.ServerIPV4.String, node.ServerIPV6.String)...)
 			}
 		case 2:
 			if _, ok := chainBucket[c.TunnelID]; !ok {
@@ -1355,13 +1368,11 @@ func (r *Repository) ListTunnels() ([]map[string]interface{}, error) {
 		}
 		t["chainNodes"] = ordered
 
-		if s, ok := t["inIp"].(string); !ok || strings.TrimSpace(s) == "" {
-			if ips := inNodeIPs[tunnelID]; len(ips) > 0 {
-				t["inIp"] = strings.Join(ips, ",")
-			}
-		}
 	}
-
+	for id, ips := range inNodeIPs {
+		hosts, _ := ParseCustomTunnelInIPs(strings.Join(ips, ","), tunnelMap[id]["listenFamily"].(string))
+		tunnelMap[id]["inIp"] = strings.Join(hosts, ",")
+	}
 	result := make([]map[string]interface{}, 0, len(orderedIDs))
 	for _, id := range orderedIDs {
 		if t, ok := tunnelMap[id]; ok {
@@ -2180,6 +2191,7 @@ func (r *Repository) exportTunnels() ([]model.TunnelBackup, error) {
 	out := make([]model.TunnelBackup, 0, len(tunnels))
 	for _, t := range tunnels {
 		b := model.TunnelBackup{
+			InIPMode: policyDefault(t.InIPMode), ListenFamily: policyDefault(t.ListenFamily),
 			ID: t.ID, Name: t.Name, TrafficRatio: t.TrafficRatio,
 			Type: t.Type, Protocol: t.Protocol, Flow: t.Flow,
 			CreatedTime: t.CreatedTime, UpdatedTime: t.UpdatedTime,
@@ -2269,7 +2281,7 @@ func (r *Repository) exportForwardPorts(forwardID int64) ([]model.ForwardPortBac
 	}
 	out := make([]model.ForwardPortBackup, 0, len(fps))
 	for _, fp := range fps {
-		out = append(out, model.ForwardPortBackup{NodeID: fp.NodeID, Port: fp.Port})
+		out = append(out, model.ForwardPortBackup{NodeID: fp.NodeID, Port: fp.Port, InIP: fp.InIP.String})
 	}
 	return out, nil
 }
@@ -2628,7 +2640,19 @@ func importNodes(tx *gorm.DB, nodes []model.NodeBackup, now int64) (int, error) 
 func importTunnels(tx *gorm.DB, tunnels []model.TunnelBackup, now int64) (int, error) {
 	count := 0
 	for _, t := range tunnels {
+		if _, err := NormalizeTunnelInIPMode(t.InIPMode); err != nil {
+			return count, err
+		}
+		if _, err := NormalizeTunnelListenFamily(t.ListenFamily); err != nil {
+			return count, err
+		}
+		if t.InIPMode == "custom" {
+			if _, err := ParseCustomTunnelInIPs(t.InIP, t.ListenFamily); err != nil {
+				return count, err
+			}
+		}
 		item := model.Tunnel{
+			InIPMode: t.InIPMode, ListenFamily: t.ListenFamily,
 			ID:              t.ID,
 			Name:            t.Name,
 			TrafficRatio:    t.TrafficRatio,
@@ -2647,7 +2671,7 @@ func importTunnels(tx *gorm.DB, tunnels []model.TunnelBackup, now int64) (int, e
 		err := tx.Clauses(clause.OnConflict{
 			Columns: []clause.Column{{Name: "id"}},
 			DoUpdates: clause.AssignmentColumns([]string{
-				"name", "traffic_ratio", "type", "protocol", "flow", "updated_time", "status", "in_ip", "inx", "ip_preference", "probe_target_host", "probe_target_port",
+				"name", "traffic_ratio", "type", "protocol", "flow", "updated_time", "status", "in_ip", "in_ip_mode", "listen_family", "inx", "ip_preference", "probe_target_host", "probe_target_port",
 			}),
 		}).Create(&item).Error
 		if err != nil {
@@ -2671,6 +2695,13 @@ func importTunnels(tx *gorm.DB, tunnels []model.TunnelBackup, now int64) (int, e
 				}),
 			}).Create(&chainItem).Error
 			if err != nil {
+				return count, err
+			}
+		}
+		// Older backups predate the policy columns. Protect manual hosts even
+		// when the database has already completed the schema migration.
+		if t.InIPMode == "" && t.ListenFamily == "" && strings.TrimSpace(t.InIP) != "" {
+			if err := classifyLegacyIngress(tx, []model.Tunnel{item}); err != nil {
 				return count, err
 			}
 		}
@@ -2725,7 +2756,7 @@ func importForwards(tx *gorm.DB, forwards []model.ForwardBackup, now int64) (int
 				return count, err
 			}
 			for _, fp := range *f.ForwardPorts {
-				if err := tx.Create(&model.ForwardPort{ForwardID: f.ID, NodeID: fp.NodeID, Port: fp.Port}).Error; err != nil {
+				if err := tx.Create(&model.ForwardPort{ForwardID: f.ID, NodeID: fp.NodeID, Port: fp.Port, InIP: sql.NullString{String: fp.InIP, Valid: fp.InIP != ""}}).Error; err != nil {
 					return count, err
 				}
 			}
@@ -3049,7 +3080,7 @@ func (r *Repository) GetUserTunnelByID(id int64) (*model.UserTunnel, error) {
 
 // ─── Migration ───────────────────────────────────────────────────────
 
-const currentSchemaVersion = 6
+const currentSchemaVersion = 7
 
 var ensurePostgresIDDefaultsFn = ensurePostgresIDDefaults
 var migrateViteConfigValueColumnTypeFn = migrateViteConfigValueColumnType
@@ -3131,6 +3162,11 @@ func migrateSchema(db *gorm.DB) error {
 		}
 	}
 
+	if ver < 7 && db.Migrator().HasTable(&model.Tunnel{}) {
+		if err := db.Transaction(migrateLegacyTunnelIngress); err != nil {
+			return err
+		}
+	}
 	setSchemaVersion(db, currentSchemaVersion)
 	return nil
 }
@@ -3529,63 +3565,13 @@ func quoteSQLLiteral(value string) string {
 
 // ─── Helper Functions ────────────────────────────────────────────────
 
-func resolveForwardIngress(db *gorm.DB, forwardID int64, tunnelID int64) (string, sql.NullInt64, error) {
-	var tunnelInIP sql.NullString
-	db.Model(&model.Tunnel{}).Select("in_ip").Where("id = ?", tunnelID).Limit(1).Scan(&tunnelInIP)
-
-	type fpRow struct {
-		Port     sql.NullInt64
-		ServerIP sql.NullString
-		InIP     sql.NullString
+func resolveForwardIngress(db *gorm.DB, forwardID int64) (string, sql.NullInt64, error) {
+	endpoints, port, err := forwardIngress(db, forwardID)
+	pairs := make([]string, 0, len(endpoints))
+	for _, e := range endpoints {
+		pairs = append(pairs, formatForwardIngressAddress(e.Host, int64(e.Port)))
 	}
-	var fpRows []fpRow
-	err := db.Model(&model.ForwardPort{}).
-		Select("forward_port.port, node.server_ip, forward_port.in_ip").
-		Joins("LEFT JOIN node ON node.id = forward_port.node_id").
-		Where("forward_port.forward_id = ?", forwardID).
-		Order("forward_port.id ASC").
-		Find(&fpRows).Error
-	if err != nil {
-		return "", sql.NullInt64{}, err
-	}
-
-	ports := make([]int64, 0)
-	entries := make([]string, 0)
-	seenPorts := make(map[int64]struct{})
-	seenPairs := make(map[string]struct{})
-
-	for _, row := range fpRows {
-		if !row.Port.Valid {
-			continue
-		}
-		if _, ok := seenPorts[row.Port.Int64]; !ok {
-			seenPorts[row.Port.Int64] = struct{}{}
-			ports = append(ports, row.Port.Int64)
-		}
-
-		var ip string
-		if row.InIP.Valid && strings.TrimSpace(row.InIP.String) != "" {
-			ip = strings.TrimSpace(row.InIP.String)
-		} else if row.ServerIP.Valid && strings.TrimSpace(row.ServerIP.String) != "" {
-			ip = strings.TrimSpace(row.ServerIP.String)
-		}
-
-		if ip != "" {
-			pair := formatForwardIngressAddress(ip, row.Port.Int64)
-			if _, ok := seenPairs[pair]; !ok {
-				seenPairs[pair] = struct{}{}
-				entries = append(entries, pair)
-			}
-		}
-	}
-
-	if len(ports) == 0 {
-		return "", sql.NullInt64{}, nil
-	}
-
-	inPort := sql.NullInt64{Int64: ports[0], Valid: true}
-
-	return strings.Join(entries, ","), inPort, nil
+	return strings.Join(pairs, ","), port, err
 }
 
 func formatForwardIngressAddress(host string, port int64) string {

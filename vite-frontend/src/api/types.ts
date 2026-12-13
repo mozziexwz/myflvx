@@ -1,4 +1,10 @@
 export interface NodeApiItem {
+  capabilities?: string;
+  supportsIpv6Only?: boolean;
+  forwardMode?: string;
+  tcpListenAddr?: string;
+  udpListenAddr?: string;
+  isRemote?: number;
   id: number;
   name: string;
   status: number;
@@ -38,7 +44,20 @@ export interface UserListQuery {
   [key: string]: unknown;
 }
 
+export type ListenFamily = "auto" | "v4" | "v6";
+export type InIpMode = "auto" | "custom";
+
+export interface TunnelMutationResult {
+  conflicts?: { forwardId: number; name: string; inIp: string }[];
+  partial?: boolean;
+  appliedCount?: number;
+  failedNodes?: { nodeId: number; name: string; reason: string }[];
+  warnings?: string[];
+}
+
 export interface TunnelApiItem {
+  inIpMode?: InIpMode | "";
+  listenFamily?: ListenFamily | "";
   id: number;
   name: string;
   type: number;
@@ -312,6 +331,9 @@ export interface TunnelChainNodePayload {
 }
 
 export interface TunnelMutationPayload {
+  inIpMode?: InIpMode | "";
+  listenFamily?: ListenFamily | "";
+  clearConflictingForwardBindIps?: boolean;
   id?: number;
   name?: string;
   type?: number;

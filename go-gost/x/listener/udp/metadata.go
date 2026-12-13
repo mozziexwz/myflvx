@@ -15,14 +15,16 @@ const (
 )
 
 type metadata struct {
-	readBufferSize         int
-	readQueueSize          int
-	backlog                int
-	keepalive              bool
-	ttl                    time.Duration
+	ipv6Only       bool
+	readBufferSize int
+	readQueueSize  int
+	backlog        int
+	keepalive      bool
+	ttl            time.Duration
 }
 
 func (l *udpListener) parseMetadata(md mdata.Metadata) (err error) {
+	l.md.ipv6Only = mdutil.GetBool(md, "ipv6Only")
 	const (
 		readBufferSize = "readBufferSize"
 		readQueueSize  = "readQueueSize"

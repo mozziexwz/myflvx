@@ -159,6 +159,14 @@ func (h *Handler) subscriptionGet(w http.ResponseWriter, r *http.Request) {
 		response.WriteJSON(w, response.ErrDefault("订阅不存在"))
 		return
 	}
+	if s.Type == subTypeGenerate {
+		// Never serve a cached generator result after a tunnel policy change.
+		content, _, err := h.subscriptionContent(r.Context(), s)
+		if err != nil {
+			content = ""
+		}
+		s.Content = content
+	}
 	response.WriteJSON(w, response.OK(subFileToView(*s, true)))
 }
 
@@ -427,10 +435,10 @@ func (h *Handler) subscriptionUpdateOrder(w http.ResponseWriter, r *http.Request
 }
 
 // resolveGeneratorNodes returns the owner's enabled nodes selected by a generator config.
-func (h *Handler) resolveGeneratorNodes(ctx context.Context, ownerID int64, cfg proxykit.GeneratorConfig) ([]proxykit.Proxy, error) {
+func (h *Handler) resolveGeneratorNodes(ctx context.Context, ownerID int64, cfg proxykit.GeneratorConfig) ([]proxykit.Proxy, []string, error) {
 	nodes, err := h.repo.ListProxyNodesByUser(ownerID)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	nodes = h.refreshRelayNodes(ctx, nodes)
 	byID := map[int64]model.ProxyNode{}
@@ -475,25 +483,32 @@ func (h *Handler) resolveGeneratorNodes(ctx context.Context, ownerID int64, cfg 
 		}
 	}
 	proxies := make([]proxykit.Proxy, 0, len(selected))
+	var warnings []string
 	for _, n := range selected {
+		if n.Source == proxySourceRelay && n.Config == "" {
+			warnings = append(warnings, fmt.Sprintf("中转节点「%s」无符合隧道策略的可用入口，已从订阅中跳过", n.Name))
+			continue
+		}
 		p, err := proxyFromNode(n)
 		if err != nil {
 			continue
 		}
 		proxies = append(proxies, p)
 	}
-	return proxies, nil
+	return proxies, warnings, nil
 }
 
 func (h *Handler) renderGeneratedSubscription(ctx context.Context, ownerID int64, cfg proxykit.GeneratorConfig) (proxykit.RenderResult, error) {
-	proxies, err := h.resolveGeneratorNodes(ctx, ownerID, cfg)
+	proxies, warnings, err := h.resolveGeneratorNodes(ctx, ownerID, cfg)
 	if err != nil {
 		return proxykit.RenderResult{}, err
 	}
 	if len(proxies) == 0 {
 		return proxykit.RenderResult{}, fmt.Errorf("没有可用的节点（节点未启用或未选择）")
 	}
-	return proxykit.Render(cfg, proxies)
+	res, err := proxykit.Render(cfg, proxies)
+	res.Warnings = append(res.Warnings, warnings...)
+	return res, err
 }
 
 func (h *Handler) subscriptionPreview(w http.ResponseWriter, r *http.Request) {
@@ -507,13 +522,18 @@ func (h *Handler) subscriptionPreview(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	proxies, err := h.resolveGeneratorNodes(r.Context(), userID, req.GenConfig)
+	proxies, warnings, err := h.resolveGeneratorNodes(r.Context(), userID, req.GenConfig)
 	if err != nil {
 		response.WriteJSON(w, response.Err(-2, err.Error()))
 		return
 	}
 	if len(proxies) == 0 {
-		response.WriteJSON(w, response.ErrDefault("没有可用的节点（节点未启用或未选择）"))
+		failure := response.ErrDefault("没有可用的节点（节点未启用或未选择）")
+		if len(warnings) > 0 {
+			failure.Msg = strings.Join(warnings, "；")
+			failure.Data = map[string]any{"warnings": warnings, "nodeCount": 0}
+		}
+		response.WriteJSON(w, failure)
 		return
 	}
 	res, err := proxykit.Render(req.GenConfig, proxies)
@@ -521,7 +541,7 @@ func (h *Handler) subscriptionPreview(w http.ResponseWriter, r *http.Request) {
 		response.WriteJSON(w, response.ErrDefault(err.Error()))
 		return
 	}
-	response.WriteJSON(w, response.OK(map[string]interface{}{"content": res.Content, "warnings": res.Warnings, "nodeCount": len(proxies)}))
+	response.WriteJSON(w, response.OK(map[string]interface{}{"content": res.Content, "warnings": append(res.Warnings, warnings...), "nodeCount": len(proxies)}))
 }
 
 func (h *Handler) subscriptionTemplates(w http.ResponseWriter, r *http.Request) {
@@ -623,7 +643,7 @@ func (h *Handler) subscriptionContent(ctx context.Context, s *model.SubFile) (st
 		if err != nil {
 			return "", nil, err
 		}
-		proxies, err := h.resolveGeneratorNodes(ctx, s.UserID, cfg)
+		proxies, _, err := h.resolveGeneratorNodes(ctx, s.UserID, cfg)
 		if err != nil {
 			return "", nil, err
 		}

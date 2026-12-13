@@ -585,6 +585,11 @@ func setupNftablesHandler(t *testing.T) nftablesTestFixture {
 		t.Fatalf("open repo: %v", err)
 	}
 
+	t.Cleanup(func() {
+		if err := r.Close(); err != nil {
+			t.Error(err)
+		}
+	})
 	h := New(r, "test-secret")
 	now := time.Now().UnixMilli()
 	if _, err := r.CreateUser("admin", "hash", 0, now+86400000, 1, 1, 100, 1, 0, now); err != nil {
@@ -624,7 +629,7 @@ func seedTunnelForNftables(t *testing.T, h *Handler, name string, nodeID int64) 
 	if tx.Error != nil {
 		t.Fatalf("begin tx: %v", tx.Error)
 	}
-	tunnelID, err := h.repo.CreateTunnelTx(tx, name, 1, 1, 1, now, 1, nil, 1, "", "", 0)
+	tunnelID, err := h.repo.CreateTunnelTx(tx, name, 1, 1, 1, now, 1, nil, 1, "", "", "", "", 0)
 	if err != nil {
 		_ = tx.Rollback().Error
 		t.Fatalf("create tunnel: %v", err)
@@ -707,5 +712,73 @@ func assertNftablesSuccessWithBody(t *testing.T, res *httptest.ResponseRecorder)
 	}
 	if payload.Code != 0 {
 		t.Fatalf("expected success, got %+v", payload)
+	}
+}
+
+func TestIngressNftPreflightIncludesPausedAndAppliesOnce(t *testing.T) {
+	fixture := setupNftablesHandler(t)
+	h, id := fixture.handler, fixture.nodeID
+	manager := &fakeNftablesManager{}
+	h.nftablesManager = manager
+	seedNftablesSSHConfig(t, h, id)
+	if err := h.repo.UpdateNode(id, "nft-node", "198.51.100.10", "198.51.100.10", "2001:db8::42", "1000-65535", nil, nil, nil, nil, nil, "nftables", 0, 0, 0, "[::]", "[::]", time.Now().UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	tid := seedTunnelForNftables(t, h, "nft-entry", id)
+	v4 := seedForwardForNftables(t, h, tid, id, "203.0.113.9:8080")
+	if err := h.repo.UpdateForwardStatus(v4.ID, 0, time.Now().UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	seedForwardForNftables(t, h, tid, id, "[2001:db8::10]:80")
+	payload := map[string]any{"id": tid, "name": "nft-entry", "type": 1, "listenFamily": "v6", "inNodeId": []map[string]any{{"nodeId": id}}}
+	res := postJSONToHandler(t, h.tunnelUpdate, payload)
+	if !strings.Contains(res.Body.String(), "203.0.113.9") || manager.reconcileCount() != 0 {
+		t.Fatalf("preflight failed %s", res.Body)
+	}
+	if got, _ := h.getTunnelRecord(tid); got.ListenFamily != "auto" {
+		t.Fatalf("saved incompatible policy %+v", got)
+	}
+	if err := h.deleteForwardByID(v4.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := h.repo.CreateForwardTx(1, "admin", "second", tid, "[2001:db8::20]:443", "fifo", time.Now().UnixMilli(), 2, []int64{id}, 20001, "", nil, 0, 0, nil, 0, 0, 0); err != nil {
+		t.Fatal(err)
+	}
+	res = postJSONToHandler(t, h.tunnelUpdate, payload)
+	assertNftablesSuccessWithBody(t, res)
+	if manager.reconcileCount() != 1 || len(manager.lastPlan.Rules) != 2 {
+		t.Fatalf("reconciles %d, plan %+v", manager.reconcileCount(), manager.lastPlan)
+	}
+	for _, rule := range manager.lastPlan.Rules {
+		if rule.IngressFamily != "ipv6" {
+			t.Fatalf("%+v", rule)
+		}
+	}
+	tunnel, _ := h.getTunnelRecord(tid)
+	if err := h.validateNftablesForwardRequest(tunnel, "198.51.100.1:80", []int64{id}); err == nil {
+		t.Fatal("accepted IPv4 target")
+	}
+}
+
+func TestIngressListenerPreservesExactAddresses(t *testing.T) {
+	for _, tc := range []struct{ family, addr, want string }{
+		{"v4", "[::]", "0.0.0.0:1234"}, {"v4", "10.0.0.2", "10.0.0.2:1234"},
+		{"v6", "[::]", "[::]:1234"}, {"v6", "2001:db8::10", "[2001:db8::10]:1234"},
+	} {
+		node := &nodeRecord{TCPListenAddr: tc.addr, UDPListenAddr: tc.addr}
+		services := buildForwardServiceConfigs("1_1_0", &forwardRecord{RemoteAddr: "203.0.113.1:80"}, &tunnelRecord{ListenFamily: tc.family}, node, 1234, "", forwardRuntimeLimiters{})
+		if len(services) != 2 {
+			t.Fatal(services)
+		}
+		for _, svc := range services {
+			ln := svc["listener"].(map[string]any)
+			md, _ := ln["metadata"].(map[string]any)
+			if svc["addr"] != tc.want || (md["ipv6Only"] == true) != (tc.family == "v6") {
+				t.Fatalf("bad listener %+v", svc)
+			}
+			if ln["type"] == "udp" && (md["keepAlive"] != true || md["ttl"] != "30s") {
+				t.Fatal(md)
+			}
+		}
 	}
 }

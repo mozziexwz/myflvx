@@ -49,6 +49,8 @@ func (l *tcpListener) Init(md md.Metadata) (err error) {
 	network := "tcp"
 	if xnet.IsIPv4(l.options.Addr) {
 		network = "tcp4"
+	} else if l.md.ipv6Only {
+		network = "tcp6"
 	}
 
 	lc := net.ListenConfig{}

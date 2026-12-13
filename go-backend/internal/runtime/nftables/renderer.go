@@ -20,9 +20,13 @@ func RenderTable(plan NodePlan) string {
 		if family != "" {
 			dnatFamily = family + " "
 		}
+		prefix := ""
+		if rule.IngressFamily == "ipv4" || rule.IngressFamily == "ipv6" {
+			prefix = "meta nfproto " + rule.IngressFamily + " "
+		}
 		for _, protocol := range normalizedProtocols(rule.Protocols) {
-			b.WriteString(fmt.Sprintf("    %s dport %d counter dnat %sto %s comment %q\n",
-				protocol,
+			b.WriteString(fmt.Sprintf("    %s%s dport %d counter dnat %sto %s comment %q\n",
+				prefix, protocol,
 				rule.InPort,
 				dnatFamily,
 				formatDNATTarget(rule.TargetHost, rule.TargetPort),
@@ -77,12 +81,12 @@ func counterComment(forwardID int64, direction, protocol string) string {
 
 func RuleHash(rule Rule) string {
 	protocols := normalizedProtocols(rule.Protocols)
-	sum := sha256.Sum256([]byte(fmt.Sprintf("%d|%d|%s|%d|%s",
+	sum := sha256.Sum256([]byte(fmt.Sprintf("%d|%d|%s|%d|%s|%s",
 		rule.ForwardID,
 		rule.InPort,
 		strings.TrimSpace(rule.TargetHost),
 		rule.TargetPort,
-		strings.Join(protocols, ","),
+		strings.Join(protocols, ","), rule.IngressFamily,
 	)))
 	return hex.EncodeToString(sum[:])
 }

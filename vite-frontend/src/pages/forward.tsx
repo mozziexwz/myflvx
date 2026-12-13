@@ -73,6 +73,7 @@ import {
   getConfigByName,
   updateConfig,
 } from "@/api";
+import { ingressIpFamily } from "@/pages/tunnel/form";
 import {
   type ForwardAddressItem,
   formatInAddress,
@@ -126,6 +127,7 @@ interface Forward {
 }
 
 interface Tunnel {
+  listenFamily?: "auto" | "v4" | "v6" | "";
   id: number;
   name: string;
   type?: number;
@@ -1377,7 +1379,13 @@ export default function ForwardPage() {
           .forEach((v) => collected.push(v));
       }
 
-      map.set(tunnel.id, Array.from(new Set(collected)));
+      const family = tunnel.listenFamily || "auto";
+
+      map.set(tunnel.id, Array.from(new Set(collected)).filter((host) => {
+        const ip = ingressIpFamily(host);
+
+        return ip && (family === "auto" || ip === family);
+      }));
     }
 
     return map;
@@ -2104,7 +2112,7 @@ export default function ForwardPage() {
       name: forward.name,
       tunnelId: forward.tunnelId,
       inPort: forward.inPort,
-      inIp: forward.inIp || "",
+      inIp: tunnelInIpOptionMap.get(forward.tunnelId)?.includes(forward.inIp) ? forward.inIp : "",
       remoteAddr: forward.remoteAddr.split(",").join("\n"),
       interfaceName: forward.interfaceName || "",
       strategy: forward.strategy || "fifo",

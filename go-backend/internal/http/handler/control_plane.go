@@ -16,6 +16,7 @@ import (
 	"go-backend/internal/http/client"
 	runtimenft "go-backend/internal/runtime/nftables"
 	"go-backend/internal/store/model"
+	"go-backend/internal/store/repo"
 	"go-backend/internal/ws"
 )
 
@@ -234,6 +235,10 @@ func (h *Handler) syncForwardServices(forward *forwardRecord, method string, all
 }
 
 func (h *Handler) syncForwardServicesWithWarnings(forward *forwardRecord, method string, allowFallbackAdd bool) ([]string, error) {
+	return h.syncForwardServicesForEntry(forward, method, allowFallbackAdd, 0)
+}
+
+func (h *Handler) syncForwardServicesForEntry(forward *forwardRecord, method string, allowFallbackAdd bool, entryID int64) ([]string, error) {
 	if h == nil || forward == nil {
 		return nil, errors.New("invalid forward sync context")
 	}
@@ -258,6 +263,15 @@ func (h *Handler) syncForwardServicesWithWarnings(forward *forwardRecord, method
 	ports, err := h.listForwardPorts(forward.ID)
 	if err != nil {
 		return nil, err
+	}
+	if entryID != 0 {
+		selected := ports[:0]
+		for _, fp := range ports {
+			if fp.NodeID == entryID {
+				selected = append(selected, fp)
+			}
+		}
+		ports = selected
 	}
 	if len(ports) == 0 {
 		return nil, errors.New("转发入口端口不存在")
@@ -358,20 +372,33 @@ func (h *Handler) syncForwardServicesWithWarnings(forward *forwardRecord, method
 		if err != nil {
 			return nil, err
 		}
+		if err := validateForwardBindIP(fp.InIP, tunnel.ListenFamily); err != nil {
+			return warnings, err
+		}
+		if tunnel.ListenFamily == "v4" || tunnel.ListenFamily == "v6" {
+			if err := repo.CheckNodeIngress(node, tunnel.ListenFamily); err != nil {
+				return warnings, err
+			}
+			if tunnel.ListenFamily == "v6" && node.IsRemote == 1 {
+				return warnings, errors.New("联邦节点不支持仅 IPv6 监听")
+			}
+		}
 		services := buildForwardServiceConfigs(serviceBase, forward, tunnel, node, fp.Port, strings.TrimSpace(fp.InIP), runtimeLimiters)
-		_, err = h.sendNodeCommand(node.ID, method, services, true, false)
-		if err != nil && allowFallbackAdd && method == "UpdateService" {
+		strict := entryID != 0 || tunnel.ListenFamily == "v4" || tunnel.ListenFamily == "v6"
+		_, err = h.sendNodeCommand(node.ID, method, services, !strict, false)
+		if err != nil && allowFallbackAdd && method == "UpdateService" && (!strict || isNotFoundError(err)) {
 			if isNotFoundError(err) {
 				if delErr := h.deleteForwardServicesOnNode(forward, node.ID); delErr != nil && !isNotFoundError(delErr) {
 					return warnings, fmt.Errorf("节点 %s 清理旧服务失败: %w", node.Name, delErr)
 				}
 			}
-			_, err = h.sendNodeCommand(node.ID, "AddService", services, true, false)
+			_, err = h.sendNodeCommand(node.ID, "AddService", services, !strict, false)
 		}
 		if err != nil && strings.EqualFold(strings.TrimSpace(method), "UpdateService") && isAddressAlreadyInUseError(err) {
 			err = h.rebindForwardServiceOnSelfOccupiedPort(forward, node, fp.Port, services)
 		}
-		if err != nil && strings.EqualFold(strings.TrimSpace(method), "UpdateService") && isCannotAssignRequestedAddressError(err) {
+		// A policy change must not silently broaden an administrator's exact bind.
+		if !strict && err != nil && strings.EqualFold(strings.TrimSpace(method), "UpdateService") && isCannotAssignRequestedAddressError(err) {
 			var warning string
 			warning, err = h.fallbackForwardPortToDefaultBind(forward, tunnel, node, fp, serviceBase, runtimeLimiters)
 			if err == nil && warning != "" {
@@ -392,6 +419,16 @@ func (h *Handler) syncForwardServicesWithWarnings(forward *forwardRecord, method
 	// Keep paused forwards paused after UpdateService/AddService, since agent-side UpdateService
 	// always restarts services.
 	if forward.Status != 1 {
+		if entryID != 0 {
+			handled, missing, err := h.controlForwardServicesOnNode(entryID, []string{serviceBase}, "PauseService")
+			if err != nil {
+				return warnings, err
+			}
+			if !handled {
+				return warnings, missing
+			}
+			return warnings, nil
+		}
 		if err := h.controlForwardServices(forward, "PauseService", false); err != nil {
 			return warnings, err
 		}
@@ -1926,6 +1963,12 @@ func buildForwardServiceConfigs(baseName string, forward *forwardRecord, tunnel 
 			} else {
 				serviceAddr = processServerAddress(net.JoinHostPort(strings.Trim(trimmedBindIP, "[]"), strconv.Itoa(port)))
 			}
+		} else if tunnel != nil && (tunnel.ListenFamily == "v4" || tunnel.ListenFamily == "v6") {
+			host, err := repo.TunnelListenerHost(listenerAddr, tunnel.ListenFamily)
+			if err != nil {
+				return nil
+			}
+			serviceAddr = net.JoinHostPort(host, strconv.Itoa(port))
 		} else {
 			serviceAddr = processServerAddress(fmt.Sprintf("%s:%d", listenerAddr, port))
 		}
@@ -1970,6 +2013,13 @@ func buildForwardServiceConfigs(baseName string, forward *forwardRecord, tunnel 
 				"ttl":       "30s",
 			}
 			service["listener"].(map[string]interface{})["metadata"] = listenerMetadata
+		}
+		if tunnel != nil && tunnel.ListenFamily == "v6" {
+			listener := service["listener"].(map[string]any)
+			if listener["metadata"] == nil {
+				listener["metadata"] = map[string]any{}
+			}
+			listener["metadata"].(map[string]any)["ipv6Only"] = true
 		}
 		if tunnel != nil && tunnel.Type == 2 {
 			service["handler"].(map[string]interface{})["chain"] = fmt.Sprintf("chains_%d", forward.TunnelID)

@@ -1,5 +1,8 @@
 import type {
   BatchOperationFailure,
+  ListenFamily,
+  InIpMode,
+  TunnelMutationResult,
   TunnelBatchDeletePreviewApiData,
   TunnelDeletePreviewApiData,
 } from "@/api/types";
@@ -38,6 +41,7 @@ import {
   ModalBody,
   ModalFooter,
 } from "@/shadcn-bridge/heroui/modal";
+import { Switch } from "@/shadcn-bridge/heroui/switch";
 import { Chip } from "@/shadcn-bridge/heroui/chip";
 import { Spinner } from "@/shadcn-bridge/heroui/spinner";
 import { Divider } from "@/shadcn-bridge/heroui/divider";
@@ -78,6 +82,8 @@ import {
   createTunnelFormDefaults,
   getTunnelFlowDisplay,
   getTunnelTypeDisplay,
+  ingressProblem,
+  nodeIngressAddresses,
   validateTunnelForm,
 } from "@/pages/tunnel/form";
 import { useLocalStorageState } from "@/hooks/use-local-storage-state";
@@ -98,6 +104,8 @@ interface ChainTunnel {
 }
 
 interface Tunnel {
+  inIpMode?: InIpMode;
+  listenFamily?: ListenFamily;
   id: number;
   inx?: number;
   name: string;
@@ -116,6 +124,11 @@ interface Tunnel {
 }
 
 interface Node {
+  forwardMode?: string;
+  isRemote?: number;
+  supportsIpv6Only?: boolean;
+  tcpListenAddr?: string;
+  udpListenAddr?: string;
   id: number;
   name: string;
   status: number; // 1: 在线, 0: 离线
@@ -126,6 +139,8 @@ interface Node {
 }
 
 interface TunnelForm {
+  inIpMode: InIpMode;
+  listenFamily: ListenFamily;
   id?: number;
   name: string;
   type: number;
@@ -163,6 +178,17 @@ const EMPTY_BATCH_RESULT_MODAL_STATE: BatchResultModalState = {
 
 const DEFAULT_TUNNEL_DELETE_ACTION: TunnelDeleteAction = "replace";
 
+function IngressBadges({ tunnel }: { tunnel: Tunnel }) {
+  return (
+    <span className="inline-flex flex-wrap gap-1">
+      <Chip size="sm" variant="flat">
+        {tunnel.listenFamily === "v6" ? "仅 IPv6" : tunnel.listenFamily === "v4" ? "仅 IPv4" : "双栈"}
+      </Chip>
+      {tunnel.inIpMode === "custom" && <Chip size="sm" variant="flat">手动</Chip>}
+    </span>
+  );
+}
+
 const TUNNEL_ORDER_KEY = "tunnel-order";
 
 const mapTunnelApiItems = (items: any[]): Tunnel[] => {
@@ -196,6 +222,8 @@ export default function TunnelPage() {
   );
 
   // 模态框状态
+  const [conflicts, setConflicts] = useState<TunnelMutationResult["conflicts"]>();
+  const [partialResult, setPartialResult] = useState<TunnelMutationResult>();
   const [modalOpen, setModalOpen] = useState(false);
   const [deleteModalOpen, setDeleteModalOpen] = useState(false);
   const [diagnosisModalOpen, setDiagnosisModalOpen] = useState(false);
@@ -447,6 +475,8 @@ export default function TunnelPage() {
       chainNodes: tunnel.chainNodes || [],
       flow: tunnel.flow,
       trafficRatio: tunnel.trafficRatio,
+      inIpMode: tunnel.inIpMode || "auto",
+      listenFamily: tunnel.listenFamily || "auto",
       inIp: tunnel.inIp
         ? tunnel.inIp
             .split(",")
@@ -707,7 +737,9 @@ export default function TunnelPage() {
   };
 
   // 提交表单
-  const handleSubmit = async () => {
+  const ingressError = modalOpen ? ingressProblem(form, nodes) : "";
+
+  const handleSubmit = async (confirmClear = false) => {
     if (!validateForm()) return;
 
     setSubmitLoading(true);
@@ -731,7 +763,8 @@ export default function TunnelPage() {
 
       const data = {
         ...form,
-        inIp: inIpString,
+        inIp: form.inIpMode === "custom" ? inIpString : "",
+        clearConflictingForwardBindIps: confirmClear,
         outNodeId: cleanedOutNodeId,
         chainNodes: cleanedChainNodes,
       };
@@ -740,8 +773,18 @@ export default function TunnelPage() {
         ? await updateTunnel(data)
         : await createTunnel(data);
 
+      if (response.code !== 0 && response.data?.conflicts?.length) {
+        setConflicts(response.data.conflicts);
+
+        return;
+      }
+      setConflicts(undefined);
       if (response.code === 0) {
-        toast.success(isEdit ? "更新成功" : "创建成功");
+        if (response.data?.partial || response.data?.failedNodes?.length || response.data?.warnings?.length) {
+          setPartialResult(response.data);
+        } else {
+          toast.success(isEdit ? "更新成功" : "创建成功");
+        }
         setModalOpen(false);
         await refreshTunnelList(false);
       } else {
@@ -1638,6 +1681,7 @@ export default function TunnelPage() {
                       >
                         {typeDisplay.text}
                       </Chip>
+                      <IngressBadges tunnel={tunnel} />
                     </TableCell>
                     <TableCell>
                        <div className="flex items-center gap-1.5 text-xs">
@@ -1735,7 +1779,7 @@ export default function TunnelPage() {
                               <h3 className="font-semibold text-foreground truncate text-sm">
                                 {tunnel.name}
                               </h3>
-                              <div className="flex items-center gap-1.5 mt-1">
+                              <div className="flex flex-wrap items-center gap-1.5 mt-1">
                                 <Chip
                                   className={tunnelTypeChipClassName}
                                   color={typeDisplay.color as any}
@@ -1744,6 +1788,7 @@ export default function TunnelPage() {
                                 >
                                   {typeDisplay.text}
                                 </Chip>
+                                <IngressBadges tunnel={tunnel} />
                               </div>
                             </div>
                             <div
@@ -2100,25 +2145,87 @@ export default function TunnelPage() {
                     />
                   </div>
 
-                  <Textarea
-                    description="入口IP由系统自动从入口节点采集，无需手动填写。支持多个IP，每行一个地址，留空则使用入口节点IP"
-                    errorMessage={errors.inIp}
-                    isInvalid={!!errors.inIp}
-                    label="入口IP"
-                    maxRows={5}
-                    minRows={3}
-                    placeholder="一行一个IP地址或域名，例如:&#10;192.168.1.100&#10;example.com"
-                    value={form.inIp}
-                    variant="bordered"
-                    onChange={(e) =>
-                      setForm((prev) => ({ ...prev, inIp: e.target.value }))
-                    }
-                  />
+                  <section className="space-y-3 rounded-xl border border-divider p-4">
+                    <h3 className="font-semibold">对外入口地址与协议栈</h3>
+                    <RadioGroup
+                      label="地址来源"
+                      orientation="horizontal"
+                      value={form.inIpMode}
+                      onValueChange={(mode) => setForm((prev) => ({ ...prev, inIpMode: mode as InIpMode }))}
+                    >
+                      <Radio value="auto">自动从入口节点采集</Radio>
+                      <Radio value="custom">手动指定入口地址</Radio>
+                    </RadioGroup>
+                    <div className="flex flex-wrap items-center gap-4 text-sm">
+                      <span className="font-medium">入口协议栈</span>
+                      {(["v4", "v6"] as const).map((key) => (
+                        <label key={key} className="flex items-center gap-2">
+                          <Switch
+                            aria-label={"IP" + key}
+                            isSelected={form.listenFamily === "auto" || form.listenFamily === key}
+                            onValueChange={(on) => {
+                              if (!on && form.listenFamily === key) {
+                                toast.error("至少保留一个入口协议栈");
+
+                                return;
+                              }
+                              setForm((prev) => ({
+                                ...prev,
+                                listenFamily: on ? "auto" : key === "v4" ? "v6" : "v4",
+                              }));
+                            }}
+                          />
+                          IP{key}
+                        </label>
+                      ))}
+                    </div>
+                    <p className="text-xs text-default-500">
+                      单独启用一项会限制新连接的协议栈。两项都开启时保留节点原有监听设置。
+                    </p>
+                    {form.inIpMode === "custom" ? (
+                      <>
+                        <Textarea
+                          description="每行一个域名或 IP，不带端口。域名解析需与监听协议栈一致。"
+                          label="手动入口地址"
+                          maxRows={5}
+                          minRows={2}
+                          placeholder="entry.example.com"
+                          value={form.inIp}
+                          variant="bordered"
+                          onChange={(e) => setForm((prev) => ({ ...prev, inIp: e.target.value }))}
+                        />
+                        {form.inNodeId.length > 1 && (
+                          <p className="text-sm text-warning">
+                            多入口端口不同时，请按入口节点顺序逐一填写地址。数量不符时只使用第一个端口，建议改用自动采集。
+                          </p>
+                        )}
+                      </>
+                    ) : (
+                      <div className="space-y-1 text-xs text-default-500">
+                        {!form.inNodeId.length && <p>选择入口节点后可预览对外地址。</p>}
+                        {form.inNodeId.map(({ nodeId }) => {
+                          const node = nodes.find((n) => n.id === nodeId);
+
+                          return node && (
+                            <p key={nodeId} className="break-all">
+                              {node.name} · {nodeIngressAddresses(node, form.listenFamily).join(" / ") || "无匹配地址"}
+                            </p>
+                          );
+                        })}
+                      </div>
+                    )}
+                    {ingressError && (
+                      <div className="text-sm text-danger" role="alert">
+                        {ingressError}
+                        <Button size="sm" variant="light" onPress={refreshNodes}>刷新节点</Button>
+                      </div>
+                    )}
+                  </section>
 
                   {form.type === 2 && (
                     <Select
-                      description="当节点同时拥有IPv4和IPv6地址时，选择隧道连接使用的地址类型"
-                      label="隧道连接地址偏好"
+                      description="仅影响隧道内部节点间的拨号顺序，不改变对外入口地址或监听范围。"
+                      label="隧道内部通信地址偏好"
                       placeholder="自动选择"
                       selectedKeys={[form.ipPreference || ""]}
                       variant="bordered"
@@ -2951,7 +3058,8 @@ export default function TunnelPage() {
                 <Button
                   color="primary"
                   isLoading={submitLoading}
-                  onPress={handleSubmit}
+                  isDisabled={Boolean(ingressError)}
+                  onPress={() => handleSubmit()}
                 >
                   {submitLoading
                     ? isEdit
@@ -2964,6 +3072,38 @@ export default function TunnelPage() {
               </ModalFooter>
             </>
           )}
+        </ModalContent>
+      </Modal>
+
+      <Modal isOpen={Boolean(conflicts)} scrollBehavior="inside" onOpenChange={(open) => !open && setConflicts(undefined)}>
+        <ModalContent>
+          <ModalHeader>确认清除 {conflicts?.length} 个冲突绑定</ModalHeader>
+          <ModalBody>
+            <p>以下转发会改用隧道默认监听，可能开放到该协议栈的其他网卡地址。</p>
+            {conflicts?.map((item, index) => (
+              <p key={index} className="break-all text-sm">#{item.forwardId} {item.name} · {item.inIp}</p>
+            ))}
+          </ModalBody>
+          <ModalFooter>
+            <Button variant="light" onPress={() => setConflicts(undefined)}>取消</Button>
+            <Button color="danger" isLoading={submitLoading} onPress={() => handleSubmit(true)}>清除绑定并保存</Button>
+          </ModalFooter>
+        </ModalContent>
+      </Modal>
+
+      <Modal isOpen={Boolean(partialResult)} scrollBehavior="inside" onOpenChange={(open) => !open && setPartialResult(undefined)}>
+        <ModalContent>
+          <ModalHeader>配置已保存，但部分节点尚未生效</ModalHeader>
+          <ModalBody>
+            {partialResult?.warnings?.map((warning) => <p key={warning} className="break-words text-sm">{warning}</p>)}
+            {!partialResult?.warnings?.length && partialResult?.failedNodes?.map((node) => (
+              <p key={node.nodeId}>{node.name} · {node.reason}</p>
+            ))}
+            <p>这些节点可能仍保留原监听。请检查节点连接与版本，恢复后重新下发隧道并验证连通性。</p>
+          </ModalBody>
+          <ModalFooter>
+            <Button color="primary" onPress={() => setPartialResult(undefined)}>知道了</Button>
+          </ModalFooter>
         </ModalContent>
       </Modal>
 

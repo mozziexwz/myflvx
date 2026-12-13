@@ -174,3 +174,15 @@ func TestRuleHashIgnoresBindIPWhenRenderingDoesNotUseIt(t *testing.T) {
 		t.Fatalf("expected bind IP to be ignored by hash when it is not rendered")
 	}
 }
+
+func TestIngressFamilyMatchAndHash(t *testing.T) {
+	for family, host := range map[string]string{"ipv4": "192.0.2.1", "ipv6": "2001:db8::42"} {
+		rule := Rule{ForwardID: 1, InPort: 20000, TargetHost: host, TargetPort: 80, Protocols: []string{"tcp", "udp"}}
+		before := RuleHash(rule)
+		rule.IngressFamily = family
+		script := RenderTable(NodePlan{Rules: []Rule{rule}})
+		if RuleHash(rule) == before || strings.Count(script, "meta nfproto "+family+" ") != 2 {
+			t.Fatal(script)
+		}
+	}
+}

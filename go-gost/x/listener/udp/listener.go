@@ -50,6 +50,8 @@ func (l *udpListener) Init(md md.Metadata) (err error) {
 	network := "udp"
 	if xnet.IsIPv4(l.options.Addr) {
 		network = "udp4"
+	} else if l.md.ipv6Only {
+		network = "udp6"
 	}
 	laddr, err := net.ResolveUDPAddr(network, l.options.Addr)
 	if err != nil {
