@@ -415,3 +415,111 @@ func TestIngressRelaySubscriptionAndDashboard(t *testing.T) {
 		t.Fatalf("stale relay %+v", mixed)
 	}
 }
+
+func TestIngressExpandSingleEntryRequiresConfirmation(t *testing.T) {
+	f := newIngressFixture(t)
+	a, b := f.node("first", "2001:db8::1"), f.node("second", "2001:db8::2")
+	f.connect("first", "ipv6only", nil)
+	f.connect("second", "ipv6only", nil)
+	req := ingressRequest("expand", a)
+	tid := f.create(req)
+	for i, ip := range []string{"198.51.100.20", "2001:db8::1", ""} {
+		f.api("forward/create", map[string]any{"name": []string{"active", "paused", "default"}[i], "tunnelId": tid, "inPort": 32001 + i, "inIp": ip, "remoteAddr": "203.0.113.1:443"}, nil)
+	}
+	f.exec("UPDATE forward SET status=0 WHERE name='paused' AND tunnel_id=?", tid)
+	// Keeping the same single entry must not invalidate a compatible bind.
+	f.api("tunnel/update", req, nil)
+	req["inNodeId"] = ingressRequest("expand", a, b)["inNodeId"]
+	checkUnchanged := func() {
+		t.Helper()
+		if mustQueryInt(t, f.r, "SELECT count(*) FROM chain_tunnel WHERE tunnel_id=? AND chain_type='1'", tid) != 1 ||
+			mustQueryString(t, f.r, "SELECT in_ip FROM forward_port WHERE port=32001") != "198.51.100.20" ||
+			mustQueryString(t, f.r, "SELECT in_ip FROM forward_port WHERE port=32002") != "2001:db8::1" {
+			t.Fatal("entry or binding changed without a committed confirmation")
+		}
+	}
+	for _, family := range []string{"auto", "v6"} {
+		req["listenFamily"] = family
+		res := f.reject("tunnel/update", req, "冲突")
+		var data struct {
+			ConflictCount int
+			Conflicts     []struct{ Name, InIP string }
+		}
+		if err := json.Unmarshal(res.Data, &data); err != nil || data.ConflictCount != 2 || len(data.Conflicts) != 2 ||
+			data.Conflicts[0].Name != "active" || data.Conflicts[0].InIP != "198.51.100.20" ||
+			data.Conflicts[1].Name != "paused" || data.Conflicts[1].InIP != "2001:db8::1" {
+			t.Fatalf("unexpected %s conflicts %s: %v", family, res.Data, err)
+		}
+		checkUnchanged()
+	}
+	req["clearConflictingForwardBindIps"] = true
+	// Fail only after the binds were cleared, not in the validation transaction.
+	f.exec(`CREATE TRIGGER reject_expansion BEFORE INSERT ON chain_tunnel
+		WHEN NEW.chain_type='1' AND NOT EXISTS (SELECT 1 FROM forward_port WHERE in_ip <> '')
+		BEGIN SELECT RAISE(ABORT, 'reject expansion'); END`)
+	f.reject("tunnel/update", req, "reject expansion")
+	f.exec("DROP TRIGGER reject_expansion")
+	checkUnchanged()
+	var result struct {
+		Partial      bool
+		AppliedCount int
+	}
+	f.api("tunnel/update", req, &result)
+	if result.Partial || result.AppliedCount != 2 || mustQueryInt(t, f.r, "SELECT count(*) FROM forward_port WHERE port BETWEEN 32001 AND 32003 AND COALESCE(in_ip,'')=''") != 6 ||
+		mustQueryInt(t, f.r, "SELECT status FROM forward WHERE name='paused' AND tunnel_id=?", tid) != 0 {
+		t.Fatalf("expansion left a binding or changed paused state: %+v", result)
+	}
+	fid := mustQueryInt(t, f.r, "SELECT id FROM forward WHERE name='active' AND tunnel_id=?", tid)
+	f.api("forward/update", map[string]any{"id": fid, "name": "edited", "tunnelId": tid, "inPort": 32001, "remoteAddr": "203.0.113.2:443"}, nil)
+	if mustQueryInt(t, f.r, "SELECT count(*) FROM forward_port WHERE forward_id=? AND COALESCE(in_ip,'')=''", fid) != 2 {
+		t.Fatal("editing restored an old binding")
+	}
+}
+
+func TestIngressCustomDDNSWithoutStaticIP(t *testing.T) {
+	f := newIngressFixture(t)
+	id := f.node("dynamic", "")
+	f.exec("UPDATE node SET server_ip='dynamic.example.org',server_ip_v4='',server_ip_v6='' WHERE id=?", id)
+	req := ingressRequest("ddns", id)
+	req["inIpMode"], req["listenFamily"], req["inIp"] = "custom", "v6", "entry.example.org"
+	f.connect("dynamic", "", nil)
+	f.reject("tunnel/create", req, "升级")
+	services := make(chan string, 8)
+	f.connect("dynamic", "ipv6only", func(cmd string, data json.RawMessage) (bool, string, any) {
+		if cmd == "AddService" || cmd == "UpdateService" {
+			services <- string(data)
+		}
+		return true, "OK", nil
+	})
+	tid := f.create(req)
+	f.api("forward/create", map[string]any{"name": "ddns-test", "tunnelId": tid, "inPort": 32001, "remoteAddr": "203.0.113.1:80"}, nil)
+	select {
+	case data := <-services:
+		if strings.Count(data, `"ipv6Only":true`) != 2 || !strings.Contains(data, "[::]:32001") {
+			t.Fatal(data)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("no service configuration for DDNS node")
+	}
+	node := map[string]any{"id": id, "name": "dynamic", "serverIp": "new.example.org", "port": "32000-32010", "udpListenAddr": "0.0.0.0"}
+	f.reject("node/update", node, "监听地址")
+	node["udpListenAddr"] = "[::]"
+	f.api("node/update", node, nil)
+	f.api("tunnel/update", req, nil)
+	if got, err := f.r.GetTunnelRecord(tid); err != nil || got == nil || got.InIP != "entry.example.org" {
+		t.Fatalf("custom host lost %+v %v", got, err)
+	}
+	req["inIpMode"] = "auto"
+	f.reject("tunnel/update", req, "IPv6")
+	req["listenFamily"] = "v4"
+	f.reject("tunnel/update", req, "IPv4")
+	req["inIpMode"] = "custom"
+	var result struct {
+		Partial      bool
+		AppliedCount int
+	}
+	f.api("tunnel/update", req, &result)
+	if result.Partial || result.AppliedCount != 1 {
+		t.Fatalf("custom IPv4 not applied: %+v", result)
+	}
+}

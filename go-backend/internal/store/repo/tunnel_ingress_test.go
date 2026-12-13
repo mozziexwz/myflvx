@@ -86,3 +86,59 @@ func TestIngressLiteralFamilyAndCapabilities(t *testing.T) {
 		t.Fatal("capability mismatch")
 	}
 }
+
+func TestIngressDDNSAddressAndListenerChecks(t *testing.T) {
+	node := &model.NodeRecord{ServerIP: "dynamic.example.org", TCPListenAddr: "::", UDPListenAddr: "[::]"}
+	for _, family := range []string{"v4", "v6"} {
+		if err := CheckNodeIngress(node, "custom", family); err != nil {
+			t.Fatalf("DDNS %s: %v", family, err)
+		}
+		for _, mode := range []string{"auto", ""} {
+			if err := CheckNodeIngress(node, mode, family); err == nil {
+				t.Errorf("mode %q accepted DDNS as an automatic %s address", mode, family)
+			}
+		}
+		conflict := "192.0.2.1"
+		if family == "v4" {
+			conflict = "2001:db8::1"
+		}
+		for _, addr := range []*string{&node.TCPListenAddr, &node.UDPListenAddr} {
+			original := *addr
+			*addr = conflict
+			if err := CheckNodeIngress(node, "custom", family); err == nil {
+				t.Errorf("custom %s accepted listener %s", family, conflict)
+			}
+			*addr = original
+		}
+	}
+}
+
+func TestIngressBindingConflictsOnExpansion(t *testing.T) {
+	r, err := Open(filepath.Join(t.TempDir(), "expansion.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	tx := r.BeginTx()
+	defer tx.Rollback()
+	if err := tx.Create(&[]model.Forward{{ID: 1, TunnelID: 10}, {ID: 2, TunnelID: 20}}).Error; err != nil {
+		t.Fatal(err)
+	}
+	if err := tx.Exec(`INSERT INTO forward_port(forward_id,node_id,port,in_ip) VALUES
+	(1,1,10001,'2001:db8::1'),(1,1,10002,''),(1,1,10003,NULL),(2,1,10004,'192.0.2.2')`).Error; err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		family    string
+		expanding bool
+		want      int
+	}{
+		{"auto", false, 0}, {"v6", false, 0}, {"v4", false, 1},
+		{"auto", true, 1}, {"v6", true, 1}, {"v4", true, 1},
+	} {
+		got, err := r.ListConflictingForwardPortBindingsTx(tx, 10, tc.family, tc.expanding)
+		if err != nil || len(got) != tc.want || (len(got) > 0 && (got[0].ForwardID != 1 || got[0].InIP != "2001:db8::1")) {
+			t.Errorf("%+v: conflicts %+v err %v", tc, got, err)
+		}
+	}
+}

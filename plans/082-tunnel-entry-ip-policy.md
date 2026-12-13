@@ -15,7 +15,7 @@
 **本次目标**：
 - **正交数据模型**：将**对外入口地址来源**（`in_ip_mode`: `auto` / `custom`）与**入口协议栈/网络监听策略**（`listen_family`: `auto` / `v4` / `v6`）解耦，完整支持：双栈自动采集、仅 IPv6 自动采集+纯 IPv6 监听、仅 IPv4 自动采集+纯 IPv4 监听、**手动填域名 + 仅 IPv6/IPv4 监听**、以及手动填 IPv6 + 双栈监听。
 - **严格准入与零静默放宽**：
-  - 单栈策略（`listen_family = v4/v6`）下，入口节点缺失目标协议栈、GOST Agent 不支持 `ipv6Only`（旧版或离线无法确认能力）、节点显式配置了冲突的 `tcpListenAddr/udpListenAddr`、或 nftables 存量转发目标协议族冲突时，**保存前直接拦截并明确提示**。
+  - 单栈策略（`listen_family = v4/v6`）下，自动采集时入口节点缺少同族地址、仅 IPv6 监听时 GOST Agent 不支持 `ipv6Only`（旧版或离线无法确认能力）、节点显式配置了冲突的 `tcpListenAddr/udpListenAddr`、或 nftables 存量转发目标协议族冲突时，**保存前直接拦截并明确提示**。
   - 存量转发存在冲突的显式 `forward_port.in_ip` 时，**禁止无提示自动清空**；先返回受影响规则列表，由管理员明确确认后再在同一事务内清除并重下发。
   - 节点编辑时若删除的 IPv4/IPv6 正被自动单栈隧道依赖，**禁止删除**；允许修改的节点 IP 与关联自动隧道的 `in_ip` 在**同一事务**内原子更新。
 - **全链路防泄露**：隧道 `inIp`、转发列表/仪表盘、监听 IP 选项与后端校验、增强版中转创建/编辑/刷新与订阅生成，全部统一遵守策略；失效中转节点停止写入订阅。
@@ -111,7 +111,9 @@
     - 若节点配置为 `"0.0.0.0"` 或具体 IPv4 地址（如 `"10.42.0.9"`）→ 属于配置冲突，**在隧道保存前置校验中直接报错拒绝**。
 - **存量转发显式 `forward_port.in_ip`（二次确认机制）**：
   - `tunnelUpdate` 切换 `listenFamily`（如改为 `v6` 或 `v4`）前，查询该隧道下所有转发（含暂停状态）中 `forward_port.in_ip != ""` 且协议族与新 `listenFamily` 冲突的记录：
-    - 符合新协议族的精确绑定**原样保留**。
+    - 仅切换协议栈时，符合新协议族的精确绑定**原样保留**。
+  - 单入口扩为多入口时，多入口转发无法编辑单独的监听 IP。所有非空绑定均算作冲突，包括暂停转发及符合新协议族的绑定。即使维持 `listenFamily=auto` 也要确认。
+  - 两类冲突共用一次确认流程。同一条绑定仅列一次。
     - 若存在冲突记录且请求未携带 `clearConflictingForwardBindIps: true`：**拒绝保存**，返回冲突详情（包含冲突数量、转发 ID、转发名称、当前绑定 IP），提示前端弹出确认框。
     - 管理员确认后，前端携带 `clearConflictingForwardBindIps: true` 重提交；后端在**同一事务**内仅清空冲突的那批 `forward_port.in_ip`（转为隧道默认监听）并随后重下发全部受影响转发。
 
@@ -192,8 +194,8 @@
    - `UpdateNodeOnline` 增加 `capabilities string` 并持久化；`GetNodeRecord` 填充 `Capabilities`；`GetTunnelRecord` 填充 `InIP`、`InIPMode`、`ListenFamily`。
    - `CreateTunnelTx` / `UpdateTunnelTx` 增加 `inIPMode`, `listenFamily`。
    - 新增 Repository 方法（严禁 handler 直调 `repo.DB()`）：
-     - `ListConflictingForwardPortBindings(tunnelID int64, listenFamily string) ([]ConflictingForwardBinding, error)`
-     - `ClearConflictingForwardPortBindIPsTx(tx *gorm.DB, tunnelID int64, listenFamily string) error`
+     - `ListConflictingForwardPortBindingsTx(tx *gorm.DB, id int64, family string, expanding bool) ([]ConflictingForwardBinding, error)`
+     - `ClearConflictingForwardPortBindIPsTx(tx *gorm.DB, bindings []ConflictingForwardBinding) error`
      - `ListAutoTunnelsByEntryNode(nodeID int64) ([]model.Tunnel, error)`
      - `UpdateNodeAndRefreshAutoTunnelsTx(...)`（或事务版 `UpdateNodeTx` + `RefreshAutoTunnelInIPsForNodeTx`）
      - `ListAllForwardsByTunnel(tunnelID int64) ([]model.ForwardRecord, error)`（含暂停状态，供 nftables 全量预检）
@@ -203,7 +205,7 @@
 1. `go-backend/internal/http/handler/mutations.go`：
    - `tunnelCreate` / `tunnelUpdate`：
      - 校验 `inIpMode`、`listenFamily`、自定义地址格式与协议族兼容。
-     - 单栈模式（`v4`/`v6`）逐一校验入口节点目标协议栈（缺一禁止保存）、节点 `tcpListenAddr/udpListenAddr` 无冲突。
+     - 单栈模式（`v4`/`v6`）逐一校验节点 `tcpListenAddr/udpListenAddr` 无冲突。仅 `auto` 采集要求每个节点提供同族地址。`custom` 允许仅配置 DDNS 域名的节点。
      - `listenFamily == "v6"` 校验全部 GOST 入口节点在线且支持 `ipv6only`（远程节点不支持时禁止保存）。
      - nftables 入口节点全量预检该隧道下所有存量转发（含暂停状态）目标协议族。
      - 存量 `forward_port.in_ip` 冲突检查：未传 `clearConflictingForwardBindIps: true` 时返回冲突明细拒绝保存；确认后与隧道更新在**同一事务**内清理。
@@ -230,8 +232,8 @@
      - **地址来源**：`自动从入口节点采集（默认）` / `手动指定入口地址`
      - **入口协议栈（控制展示范围与网络层监听）**：`IPv4 开关`（默认开）+ `IPv6 开关`（默认开），至少开一个；在**自动模式与手动模式下均可用**（支持手动域名 + 仅 IPv6 监听）。
    - 校验与前端反馈与后端严格对齐：
-     - `listenFamily === "auto"` 允许单栈节点（只要节点有任一地址即可）。
-     - `listenFamily === "v4"` 或 `"v6"` 时：要求每个入口节点具备目标协议栈；为 `"v6"` 且入口含未支持 `ipv6only` 或离线的 GOST 节点时，实时告警提示升级 Agent 并阻止提交。
+     - 自动采集且 `listenFamily === "auto"` 时，节点有任一可用入口地址即可。
+     - `listenFamily === "v4"` 或 `"v6"` 时：仅自动采集要求每个入口节点填写同族 IP，手动指定时按协议栈校验用户填写的地址。为 `"v6"` 且入口含未支持 `ipv6only` 或离线的 GOST 节点时，实时告警提示升级 Agent 并阻止提交。
      - 保存返回存量 `forward_port.in_ip` 冲突列表时，弹出明确确认对话框展示受影响的转发列表，用户确认后再带 `clearConflictingForwardBindIps: true` 提交。
      - 保存返回 `partial: true` / `failedNodes` / `warnings` 时，明确展示“配置已保存，但部分节点尚未生效”及未生效节点列表。
    - 隧道卡片/表格展示 `双栈` / `仅 IPv6` / `仅 IPv4` 及 `手动` 徽章；“隧道内部通信地址偏好”文案明确注明仅影响内部拨号。
@@ -265,7 +267,7 @@
    - **旧版 Agent 拦截**：入口节点未上报 `caps=ipv6only` 或离线时，`listenFamily="v6"` 禁止保存；`auto`/`v4` 继续兼容旧版 Agent。
    - **部分下发失败与重连恢复**：模拟一个入口节点成功、一个失败/离线 → 响应明确包含 `partial: true` 与失败节点，不得显示全部生效；模拟该节点重连触发 `onNodeOnline` → 自动补发带 `ipv6Only: true` 的最新配置。
    - **多入口缺失协议栈拦截**：`auto+v6` 下含纯 IPv4 节点禁止保存；`auto+auto` 允许单栈节点。
-   - **存量冲突绑定二次确认**：隧道切 `v6` 时存在显式 IPv4 绑定的转发 → 首次请求拦截并返回冲突规则清单；携带 `clearConflictingForwardBindIps: true` 后同事务清理并重下发；符合新协议族的精确绑定保持不变；节点自身精确监听地址不被擅自扩大。
+   - **存量冲突绑定二次确认**：隧道切 `v6` 时存在显式 IPv4 绑定的转发 → 首次请求拦截并返回冲突规则清单；携带 `clearConflictingForwardBindIps: true` 后同事务清理并重下发；仅切换协议栈时符合新协议族的精确绑定保持不变；节点自身精确监听地址不被擅自扩大。
    - **节点删除 IP 保护与同事务刷新**：存在关联 `auto+v6` 隧道时，删除节点 IPv6 禁止保存；修改节点 IPv6 地址时同事务刷新关联隧道 `in_ip`。
    - **全链路防泄露（含增强版中转与订阅）**：`v6` 隧道的 `forward/list`、`user/package`、`ListForwardEntryEndpoints`、`refreshRelayNodes`、`subscriptionPreview`/`subscriptionContent` 均绝不出现 IPv4；历史手动填了 IPv4 `RelayHost` 的中转节点在隧道切 `v6` 后不再输出旧 IPv4，无合法入口时从订阅中剔除并产出 warning；单节点双栈中转刷新不互相覆盖。
    - **nftables 存量冲突与规则渲染**：包含暂停中 IPv4 目标转发的 nftables 隧道切 `v6` → 保存前拦截，节点原规则不受影响；`RenderTable` 输出 `meta nfproto ipv4` / `meta nfproto ipv6` 且 `RuleHash` 随 `IngressFamily` 变化。
@@ -314,3 +316,12 @@ v2 复审后未发现阻塞本地开发的 P0/P1 问题。四个模块及第六�
 - 适配既有测试在 Windows 下的临时目录与数据库释放、Git Bash 路径和权限位语义，保留非 Windows 的权限检查。此前既有限速合约用例 `TestBatchAssignInsertRollbackWhenLimiterDispatchFailsContract` 一度超时，单独重跑 5 次通过。增加 WebSocket 并发请求 ID 防重后，该用例和入口策略用例一起重跑 10 轮通过。未证实当次超时的根因。补充旧备份、离线 IPv4 和过期地址用例后，仓储与合约入口用例另跑 3 轮均通过。
 - 数据库内部迁移序号由 6 升至 7，用于一次性识别历史自定义入口。未变更产品版本。升级前应备份数据库与节点配置。若回退至旧面板或旧 Agent，须恢复匹配的配置并重新检查实际监听范围，旧 Agent 无法保证 IPv6 单栈隔离。
 - **Linux 真实双栈 VPS 实机测试尚未执行**。本地合约使用模拟 Agent 和模拟 nftables 执行器，未对真实 Linux 内核应用规则。PostgreSQL 实例迁移及浏览器交互尚未实测。上线前按第六节第 2 项验证外网 TCP/UDP、Agent 重启后重放和 nftables 新建连接。
+
+## 九、基于 `4a053b0` 的边界修复（2026-12-13）
+
+- [x] 单入口扩为多入口时，将该隧道全部非空 `forward_port.in_ip` 纳入 `conflicts`。管理员确认后，在更新隧道和入口链的同一事务中复查并清空绑定。同步端口时保留端口号，不再复制原单入口绑定。未改变已有多入口隧道的编辑行为，未批量清理历史数据。
+- [x] 手动入口允许 DDNS 节点没有静态 IPv4/IPv6。表单、隧道保存、节点编辑与服务下发统一按地址来源校验。保留监听地址兼容性、手填地址格式与协议族、仅 IPv6 的 Agent 在线能力检查。自动采集沿用原校验。
+- [x] 在修复前复现两项问题，修复后新增 2 个仓储单元测试和 2 个 HTTP 合约测试，连续 5 轮通过。覆盖暂停和同族绑定、重复冲突去重、未确认时原数据不变、清空后回滚、扩容后再次编辑、DDNS 节点下发、旧 Agent 拦截及自动模式拒绝缺少同族地址。
+- [x] Windows 本地通过 `go vet ./...`、`go test ./...`、`go test ./tests/contract/...` 和 `npm run build`。另以 `go test -count=1 ./tests/contract/...` 无缓存复测通过。使用 Node 直接调用表单校验函数检查 DDNS、自动采集、TCP/UDP 监听冲突和离线或旧版 Agent，均通过。
+
+节点下发通过模拟 Agent 检查。未实测公网 DDNS 解析与动态地址变化、浏览器交互、PostgreSQL 或 Linux 真实双栈 VPS。使用 DDNS 时需确保域名能解析到当前监听协议族的可达地址。

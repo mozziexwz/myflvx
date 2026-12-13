@@ -111,7 +111,7 @@ export function ingressProblem(form: TunnelFormInput, nodes: TunnelNodeInput[]):
     const node = nodes.find((n) => n.id === nodeId);
 
     if (!node) return "入口节点不可用，请重新选择";
-    if (!nodeIngressAddresses(node, family).length) {
+    if (form.inIpMode !== "custom" && !nodeIngressAddresses(node, family).length) {
       problems.push(node.name + " 缺少" + (family === "auto" ? "入口" : family === "v6" ? " IPv6 " : " IPv4 ") + "地址");
     }
     if (family === "auto") continue;

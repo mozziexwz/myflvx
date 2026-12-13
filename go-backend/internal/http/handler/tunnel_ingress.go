@@ -12,7 +12,6 @@ import (
 
 type tunnelIngressPolicy struct {
 	mode, family, hosts string
-	bindings            []repo.ConflictingForwardBinding
 }
 
 func (h *Handler) resolveTunnelIngress(tx *gorm.DB, req map[string]any, state *tunnelCreateState, old *tunnelRecord) (tunnelIngressPolicy, error) {
@@ -51,7 +50,7 @@ func (h *Handler) resolveTunnelIngress(tx *gorm.DB, req map[string]any, state *t
 			return p, errors.New("入口节点不存在")
 		}
 		ids = append(ids, n.ID)
-		if err := repo.CheckNodeIngress(n, p.family); err != nil {
+		if err := repo.CheckNodeIngress(n, p.mode, p.family); err != nil {
 			problems = append(problems, fmt.Sprintf("%s：%v", n.Name, err))
 			continue
 		}
@@ -70,7 +69,9 @@ func (h *Handler) resolveTunnelIngress(tx *gorm.DB, req map[string]any, state *t
 				problems = append(problems, n.Name+"：请升级 Agent 以支持仅 IPv6 监听")
 			}
 		}
-		hosts = append(hosts, repo.ResolveNodeIngressHosts("auto", p.family, "", n.ServerIP, n.ServerIPv4, n.ServerIPv6)...)
+		if p.mode == "auto" {
+			hosts = append(hosts, repo.ResolveNodeIngressHosts("auto", p.family, "", n.ServerIP, n.ServerIPv4, n.ServerIPv6)...)
+		}
 	}
 	if len(problems) > 0 {
 		return p, errors.New(strings.Join(problems, "；"))
@@ -102,10 +103,7 @@ func (h *Handler) resolveTunnelIngress(tx *gorm.DB, req map[string]any, state *t
 			}
 		}
 	}
-	if old != nil {
-		p.bindings, err = h.repo.ListConflictingForwardPortBindingsTx(tx, state.TunnelID, p.family)
-	}
-	return p, err
+	return p, nil
 }
 
 func validateForwardBindIP(raw, family string) error {

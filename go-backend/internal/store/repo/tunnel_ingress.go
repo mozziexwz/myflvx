@@ -246,8 +246,9 @@ func (r *Repository) ListAutoTunnelsByEntryNode(id int64) ([]model.Tunnel, error
 	return entryTunnels(r.db, id, true)
 }
 
-func CheckNodeIngress(node *model.NodeRecord, family string) error {
-	if len(ResolveNodeIngressHosts("auto", family, "", node.ServerIP, node.ServerIPv4, node.ServerIPv6)) == 0 {
+func CheckNodeIngress(node *model.NodeRecord, mode, family string) error {
+	// Custom hosts may use DDNS. Only automatic collection needs a node address.
+	if mode != TunnelInIPModeCustom && len(ResolveNodeIngressHosts("auto", family, "", node.ServerIP, node.ServerIPv4, node.ServerIPv6)) == 0 {
 		if policyDefault(family) == "auto" {
 			return errors.New("缺少入口地址")
 		}
@@ -277,7 +278,7 @@ func validateNodeDependencies(tunnels []model.Tunnel, node *model.NodeRecord) er
 		if policyDefault(t.ListenFamily) == "auto" {
 			continue
 		}
-		if err := CheckNodeIngress(node, t.ListenFamily); err != nil {
+		if err := CheckNodeIngress(node, t.InIPMode, t.ListenFamily); err != nil {
 			conflicts = append(conflicts, t.Name+"："+err.Error())
 		}
 	}
@@ -390,20 +391,24 @@ type ConflictingForwardBinding struct {
 	InIP      string `json:"inIp"`
 }
 
-func (r *Repository) ListConflictingForwardPortBindingsTx(tx *gorm.DB, id int64, family string) ([]ConflictingForwardBinding, error) {
-	if policyDefault(family) == "auto" {
+func (r *Repository) ListConflictingForwardPortBindingsTx(tx *gorm.DB, id int64, family string, expanding bool) ([]ConflictingForwardBinding, error) {
+	if !expanding && policyDefault(family) == "auto" {
 		return nil, nil
 	}
 	var bindings []ConflictingForwardBinding
 	err := tx.Table("forward_port fp").Select("fp.id,fp.forward_id,f.name,fp.in_ip").
 		Joins("JOIN forward f ON f.id = fp.forward_id").Where("f.tunnel_id = ? AND TRIM(fp.in_ip) <> ''", id).Order("fp.id").Scan(&bindings).Error
+	// Per-forward binds cannot be edited on a multi-entry tunnel.
+	if err != nil || expanding {
+		return bindings, err
+	}
 	var conflicts []ConflictingForwardBinding
 	for _, b := range bindings {
 		if IPFamily(b.InIP) != family || !HostMatchesListenFamily(b.InIP, family) {
 			conflicts = append(conflicts, b)
 		}
 	}
-	return conflicts, err
+	return conflicts, nil
 }
 
 func (r *Repository) ClearConflictingForwardPortBindIPsTx(tx *gorm.DB, bindings []ConflictingForwardBinding) error {

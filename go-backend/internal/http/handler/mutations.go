@@ -1191,9 +1191,18 @@ func (h *Handler) tunnelUpdate(w http.ResponseWriter, r *http.Request) {
 		response.WriteJSON(w, response.ErrDefault(err.Error()))
 		return
 	}
-	if len(policy.bindings) > 0 && req["clearConflictingForwardBindIps"] != true {
+	expanding := len(uniqueInt64s(oldEntryNodeIDs)) == 1 && len(uniqueInt64s(entryNodeIDs)) > 1
+	bindings, err := h.repo.ListConflictingForwardPortBindingsTx(validationTx, id, policy.family, expanding)
+	if err != nil {
+		response.WriteJSON(w, response.ErrDefault(err.Error()))
+		return
+	}
+	if len(bindings) > 0 && req["clearConflictingForwardBindIps"] != true {
 		conflict := response.ErrDefault("现有转发的监听 IP 与入口协议栈冲突，需要确认清除")
-		conflict.Data = map[string]any{"conflicts": policy.bindings, "conflictCount": len(policy.bindings)}
+		if expanding {
+			conflict = response.ErrDefault("多入口与现有转发的指定监听 IP 冲突，需要确认清除")
+		}
+		conflict.Data = map[string]any{"conflicts": bindings, "conflictCount": len(bindings)}
 		response.WriteJSON(w, conflict)
 		return
 	}
@@ -1268,12 +1277,12 @@ func (h *Handler) tunnelUpdate(w http.ResponseWriter, r *http.Request) {
 
 	// The validation transaction was released while applying federation changes.
 	// Only clear the exact bindings seen during preflight.
-	current, err := h.repo.ListConflictingForwardPortBindingsTx(tx, id, policy.family)
-	if err == nil && !slices.Equal(current, policy.bindings) {
+	current, err := h.repo.ListConflictingForwardPortBindingsTx(tx, id, policy.family, expanding)
+	if err == nil && !slices.Equal(current, bindings) {
 		err = errors.New("转发绑定已变化，请重新确认")
 	}
 	if err == nil {
-		err = h.repo.ClearConflictingForwardPortBindIPsTx(tx, policy.bindings)
+		err = h.repo.ClearConflictingForwardPortBindIPsTx(tx, bindings)
 	}
 	if err != nil {
 		tx.Rollback()
@@ -1321,10 +1330,10 @@ func (h *Handler) tunnelUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 
 	result := &ingressApplyResult{FailedNodes: []ingressFailure{}, Warnings: []string{}}
-	needsSync := oldTunnel.ListenFamily != policy.family || len(policy.bindings) > 0 || tunnelForwardRuntimeNeedsSync(oldTunnel.Type, typeVal, oldEntryNodeIDs, newEntryNodeIDs)
+	needsSync := oldTunnel.ListenFamily != policy.family || len(bindings) > 0 || tunnelForwardRuntimeNeedsSync(oldTunnel.Type, typeVal, oldEntryNodeIDs, newEntryNodeIDs)
 	if !sameInt64Set(oldEntryNodeIDs, newEntryNodeIDs) {
 		h.cleanupTunnelForwardRuntimesOnRemovedEntryNodes(id, oldEntryNodeIDs, newEntryNodeIDs, result)
-		h.syncTunnelForwardsEntryPorts(id, newEntryNodeIDs, result)
+		h.syncTunnelForwardsEntryPorts(id, newEntryNodeIDs, expanding, result)
 	}
 
 	if typeVal == 2 {
@@ -1342,7 +1351,7 @@ func (h *Handler) tunnelUpdate(w http.ResponseWriter, r *http.Request) {
 				h.rollbackTunnelRuntime(createdChains, createdServices, id, updateProtocol)
 			}
 			applyErr = errors.Join(applyErr, h.cleanupFederationRuntime(id))
-			if oldTunnel.ListenFamily != policy.family || len(policy.bindings) > 0 || (len(federationReleaseRefs) == 0 && shouldDeferTunnelRuntimeApplyError(applyErr)) {
+			if oldTunnel.ListenFamily != policy.family || len(bindings) > 0 || (len(federationReleaseRefs) == 0 && shouldDeferTunnelRuntimeApplyError(applyErr)) {
 				result.warn("隧道运行配置尚未生效：" + applyErr.Error())
 				if needsSync {
 					response.WriteJSON(w, h.syncTunnelIngress(runtimeState, result))
@@ -1593,7 +1602,7 @@ func (h *Handler) validateTunnelEntryPortConflictsForNewEntriesTx(tx *gorm.DB, t
 	return nil
 }
 
-func (h *Handler) syncTunnelForwardsEntryPorts(tunnelID int64, entryNodeIDs []int64, result *ingressApplyResult) {
+func (h *Handler) syncTunnelForwardsEntryPorts(tunnelID int64, entryNodeIDs []int64, expanding bool, result *ingressApplyResult) {
 	if h == nil || h.repo == nil || tunnelID <= 0 {
 		return
 	}
@@ -1638,9 +1647,12 @@ func (h *Handler) syncTunnelForwardsEntryPorts(tunnelID int64, entryNodeIDs []in
 		entries := make([]forwardPortReplaceEntry, 0, len(entryNodeIDs))
 		for _, nid := range entryNodeIDs {
 			if existing, ok := oldPortByNode[nid]; ok && existing.Port > 0 {
-				// Existing entry node: keep its current port.
-				inIP := existing.InIP
-				entries = append(entries, forwardPortReplaceEntry{NodeID: nid, Port: existing.Port, InIP: inIP})
+				// Never copy a single-entry bind back after the confirmed expansion.
+				entry := forwardPortReplaceEntry{NodeID: nid, Port: existing.Port}
+				if !expanding {
+					entry.InIP = existing.InIP
+				}
+				entries = append(entries, entry)
 				continue
 			}
 

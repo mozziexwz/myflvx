@@ -376,7 +376,7 @@ func (h *Handler) syncForwardServicesForEntry(forward *forwardRecord, method str
 			return warnings, err
 		}
 		if tunnel.ListenFamily == "v4" || tunnel.ListenFamily == "v6" {
-			if err := repo.CheckNodeIngress(node, tunnel.ListenFamily); err != nil {
+			if err := repo.CheckNodeIngress(node, tunnel.InIPMode, tunnel.ListenFamily); err != nil {
 				return warnings, err
 			}
 			if tunnel.ListenFamily == "v6" && node.IsRemote == 1 {
