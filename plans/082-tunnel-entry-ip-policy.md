@@ -315,7 +315,7 @@ v2 复审后未发现阻塞本地开发的 P0/P1 问题。四个模块及第六�
 - 用 Node 直接调用表单校验函数，检查六种组合、旧版及离线 Agent、监听地址冲突、通配与 IPv4 映射地址，均通过。没有新增前端测试框架。
 - 适配既有测试在 Windows 下的临时目录与数据库释放、Git Bash 路径和权限位语义，保留非 Windows 的权限检查。此前既有限速合约用例 `TestBatchAssignInsertRollbackWhenLimiterDispatchFailsContract` 一度超时，单独重跑 5 次通过。增加 WebSocket 并发请求 ID 防重后，该用例和入口策略用例一起重跑 10 轮通过。未证实当次超时的根因。补充旧备份、离线 IPv4 和过期地址用例后，仓储与合约入口用例另跑 3 轮均通过。
 - 数据库内部迁移序号由 6 升至 7，用于一次性识别历史自定义入口。未变更产品版本。升级前应备份数据库与节点配置。若回退至旧面板或旧 Agent，须恢复匹配的配置并重新检查实际监听范围，旧 Agent 无法保证 IPv6 单栈隔离。
-- **Linux 真实双栈 VPS 实机测试尚未执行**。本地合约使用模拟 Agent 和模拟 nftables 执行器，未对真实 Linux 内核应用规则。PostgreSQL 实例迁移及浏览器交互尚未实测。上线前按第六节第 2 项验证外网 TCP/UDP、Agent 重启后重放和 nftables 新建连接。
+- 本地合约使用模拟 Agent 和模拟 nftables 执行器。Linux 双栈 VPS 和 PostgreSQL 的后续外部实测结果见第十节。
 
 ## 九、基于 `4a053b0` 的边界修复（2026-12-13）
 
@@ -324,4 +324,28 @@ v2 复审后未发现阻塞本地开发的 P0/P1 问题。四个模块及第六�
 - [x] 在修复前复现两项问题，修复后新增 2 个仓储单元测试和 2 个 HTTP 合约测试，连续 5 轮通过。覆盖暂停和同族绑定、重复冲突去重、未确认时原数据不变、清空后回滚、扩容后再次编辑、DDNS 节点下发、旧 Agent 拦截及自动模式拒绝缺少同族地址。
 - [x] Windows 本地通过 `go vet ./...`、`go test ./...`、`go test ./tests/contract/...` 和 `npm run build`。另以 `go test -count=1 ./tests/contract/...` 无缓存复测通过。使用 Node 直接调用表单校验函数检查 DDNS、自动采集、TCP/UDP 监听冲突和离线或旧版 Agent，均通过。
 
-节点下发通过模拟 Agent 检查。未实测公网 DDNS 解析与动态地址变化、浏览器交互、PostgreSQL 或 Linux 真实双栈 VPS。使用 DDNS 时需确保域名能解析到当前监听协议族的可达地址。
+本轮节点下发通过模拟 Agent 检查。使用 DDNS 时需确保域名能解析到当前监听协议族的可达地址。
+
+## 十、2.2.13 发布前外部实测记录
+
+以下为用户提供的外部实测结果，按验证场景脱敏记录。
+
+### Linux 双栈 VPS 跨公网验证
+
+测试环境为 Debian 13、Linux 6.12，系统保持 `bindv6only=0`。
+
+- [x] 新版 `flux_agent` 自动上报 `caps=ipv6only`。入口节点离线时，面板拦截仅 IPv6 策略保存。
+- [x] GOST 使用 `auto + v6` 时，内核监听 `[::]:port`，套接字启用 `IPV6_V6ONLY=1`。公网 IPv6 的 TCP 和 UDP 均能转发至纯 IPv4 目标，IPv4 的 TCP 和 UDP 均返回 `Connection refused`。
+- [x] 编辑保存后仍为仅 IPv6，转发列表、用户套餐、中转和订阅均未出现 IPv4 入口。自定义域名配合仅 IPv6 监听正常。动态切至仅 IPv4 后，IPv6 入口被隔离。
+- [x] 冲突绑定经二次确认后立即生效。重启 `flux_agent` 后隔离仍然有效。
+- [x] 真实 Linux 内核成功应用 nftables 的 `meta nfproto ipv6` 规则。IPv6 TCP 和 UDP 的 DNAT 转发正常，计数器增长。IPv4 TCP 和 UDP 均被拒绝。存在目标协议族冲突的已暂停 IPv4 转发时，保存前即被拦截。
+
+### 数据迁移与旧备份兼容性
+
+- [x] PostgreSQL 17 实机迁移通过。`schema_version` 从 6 升至 7，正常新增 `node.capabilities`、`tunnel.in_ip_mode` 和 `tunnel.listen_family`。历史自定义域名隧道自动归为 `inIpMode=custom`、`listenFamily=auto`。
+- [x] 真实 v1.0 旧备份已在临时隔离库完成全量导入，数据恢复正常。所有历史自定义入口均自动识别为 `inIpMode=custom`、`listenFamily=auto`，原始入口保持不变。验证结束后未留存备份数据。
+
+### 尚未人工验证
+
+- [ ] 浏览器端 UI 交互。
+- [ ] 公网真实 DDNS 地址变化后的动态解析与连通性。
