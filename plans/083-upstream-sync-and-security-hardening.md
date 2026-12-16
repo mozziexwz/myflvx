@@ -2,7 +2,7 @@
 
 > **文档性质**：供后续接手执行者（开发者 / 新会话 Agent）直接按阶段实施的完整交接计划。  
 > **制定时间**：2026-12-16  
-> **当前状态**：阶段 A 已推送（1548c29），阶段 B 验收中。
+> **当前状态**：阶段 A 已推送（1548c29），阶段 B 已推送（0b72caf），阶段 C 已通过本地验收。阶段 D 暂缓。
 
 ---
 
@@ -251,13 +251,13 @@ cmd /c "npm audit --omit=dev"
 - [x] **B2**：合并 `3.0.1-rc12`（#573 SQLite 旧库 `relay_auth_mode` 幂等迁移）与 `3.0.1-rc15`（#579 PG 链角色文本编码）
 - [x] **B3**：适配 `myflvx` 增强版中转（`enhanced_relay.go`）、`2.2.13` 隧道策略与三格式备份兼容性（不修改 `backup_alpha4.go`、不导出私有凭据）
 - [x] **B4**：同步 `tunnel.tsx` 必要的 relay pending/认证状态提示，保持 `alpha4` UI 风格
-- [ ] **B 验收**：通过 SQLite 旧库迁移、relay 认证契约、备份兼容回归与 `go-gost/x/chain` 测试，提交并推送阶段 B
+- [x] **B 验收**：通过 SQLite 旧库迁移、relay 认证契约、备份兼容回归与 `go-gost/x/chain` 测试，提交并推送阶段 B
 
 ### 阶段 C：融合 `3.0.1-rc17`（#586 显式监听 IP `bindIp`）
-- [ ] **C1**：后端区分转发返回字段 `inIp`（对外展示入口）与 `bindIp`（实际绑定 IP），与 `2.2.13` 协议栈策略完整兼容
-- [ ] **C2**：`control_plane.go` 对显式 `bindIp` 禁止 `allowBestEffort` / `allowFallbackAdd`，结合 `WithForwardPorts` / `RollbackForwardFields` 保证失败回滚
-- [ ] **C3**：前端 `forward.tsx` 编辑回填 `bindIp` 并保留失效绑定可见性，同时保留 `2.2.13` 协议族下拉过滤与扩展确认弹窗
-- [ ] **C 验收**：合并/补全 `forward_bind_contract_test.go` 与 `tunnel_in_ip_policy_contract_test.go` 双重回归测试通过，提交并推送阶段 C
+- [x] **C1**：后端区分转发返回字段 `inIp`（对外展示入口）与 `bindIp`（实际绑定 IP），与 `2.2.13` 协议栈策略完整兼容
+- [x] **C2**：`control_plane.go` 对显式 `bindIp` 禁止 `allowBestEffort` / `allowFallbackAdd`，结合 `WithForwardPorts` / `RollbackForwardFields` 保证失败回滚
+- [x] **C3**：前端 `forward.tsx` 编辑回填 `bindIp` 并保留失效绑定可见性，同时保留 `2.2.13` 协议族下拉过滤与扩展确认弹窗
+- [x] **C 验收**：合并/补全 `forward_bind_contract_test.go` 与 `tunnel_in_ip_policy_contract_test.go` 双重回归测试通过，提交并推送阶段 C
 
 ### 阶段 D：按需可选（需先确认是否实施）
 - [ ] **D1（可选）**：评估并移植 `3.0.1-rc11`（#572 面板自升级持久化任务，仓库指向 `mozziexwz/myflvx`）
@@ -277,3 +277,10 @@ cmd /c "npm audit --omit=dev"
 - 移植 rc8、rc12、rc15，保留单栈准入、入口变更冲突确认、部分失败反馈和增强版中转。上游旧库用例覆盖 schema_version 0、6、7，旧自定义入口按 2.2.13 规则同时迁移。认证策略由面板决定，旧 Relay 保留 legacy，新建和直连转 Relay 采用 required。
 - SQLite、独立 PostgreSQL 16 旧库重复启动、认证与备份测试通过。增强中转在直连和认证隧道下均验证创建、更新、删除。三格式旧隧道往返通过。增强版及原版 3.x 配置保留 required 标记但不带私有凭据，无法单靠 JSON 恢复认证隧道。alpha4 不支持此标记，禁止将认证隧道静默导出为未认证隧道。
 - 隔离 Linux 运行 chain 全套用例，含认证、缺链拒绝、缺跳恢复、TCP/TLS/KCP 传输。浏览器使用模拟接口确认认证/兼容模式和入口标识同时显示。升级与回退边界见 README。CI 仅扩充测试范围，触发条件不变。
+
+### 阶段 C（2026-12-16）
+
+- 融合 rc17 的监听绑定和事务回滚，沿用 2.2.13 入口解析及多入口扩展确认，不引入 rc16 的端口分配改动。转发列表以 inIp 展示入口，bindIp 返回符合协议族的单入口显式绑定。编辑时请求省略 inIp 保留原值，传空字符串明确清除。
+- 首轮回归发现旧库残留的异族绑定可通过新字段泄露。现按 listenFamily 过滤返回值，不改写存量数据。同族离线地址可回填，切换到不兼容隧道须明确重选。显式绑定或清空原绑定下发失败时禁止用 AddService 掩盖错误，恢复规则和端口并报告恢复失败。nftables 拒绝不支持的显式绑定。
+- 三个 Go 模块 vet 和全量测试、后端三组 race、隔离 PostgreSQL 16 契约、Linux amd64/arm64 四个构建、前端生产构建与生产依赖审计均通过。浏览器用模拟 API 验证域名展示、旧绑定置顶、单栈过滤、切换冲突拦截及重选默认入口。CI 补充监听契约及 nftables 用例，触发条件不变。
+- 阶段 A、B 的 GitHub Actions 构建和 UDP 回归均通过。未操作生产库、部署、打标签或发版。上线前仍须按 README 在隔离环境联调配套面板和节点，验证一致性数据库备份可恢复。

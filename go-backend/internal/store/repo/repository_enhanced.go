@@ -444,7 +444,7 @@ func (r *Repository) ListForwardEntryEndpoints(forwardID int64) ([]ForwardEntryE
 	if r == nil || r.db == nil {
 		return nil, errors.New("repository not initialized")
 	}
-	entries, _, err := forwardIngress(r.db, forwardID)
+	entries, _, _, err := forwardIngress(r.db, forwardID)
 	return entries, err
 }
 

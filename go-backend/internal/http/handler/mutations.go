@@ -12,6 +12,7 @@ import (
 	"math/big"
 	"net"
 	"net/http"
+	"net/netip"
 	"slices"
 	"sort"
 	"strconv"
@@ -1187,10 +1188,6 @@ func (h *Handler) tunnelUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	if err := h.validateTunnelEntryPortConflictsForNewEntriesTx(validationTx, id, oldEntryNodeIDs, entryNodeIDs); err != nil {
-		response.WriteJSON(w, response.ErrDefault(err.Error()))
-		return
-	}
 	if err := validateTunnelRuntimeBeforeApply(runtimeState); err != nil {
 		response.WriteJSON(w, response.ErrDefault(err.Error()))
 		return
@@ -1217,6 +1214,16 @@ func (h *Handler) tunnelUpdate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// Simulate the confirmed clear in the preflight transaction so that
+	// entry validation sees the same bindings as the final transaction.
+	if err := h.repo.ClearConflictingForwardPortBindIPsTx(validationTx, bindings); err != nil {
+		response.WriteJSON(w, response.ErrDefault(err.Error()))
+		return
+	}
+	if err := h.validateTunnelEntryPortConflictsForNewEntriesTx(validationTx, id, oldEntryNodeIDs, entryNodeIDs); err != nil {
+		response.WriteJSON(w, response.ErrDefault(err.Error()))
+		return
+	}
 	updateProtocol := "tls"
 	if len(runtimeState.OutNodes) > 0 && strings.TrimSpace(runtimeState.OutNodes[0].Protocol) != "" {
 		updateProtocol = strings.TrimSpace(runtimeState.OutNodes[0].Protocol)
@@ -1649,6 +1656,9 @@ func (h *Handler) validateTunnelEntryPortConflictsForNewEntriesTx(tx *gorm.DB, t
 				return nodeErr
 			}
 
+			if _, err := forwardBindIP(nil, oldPorts, newEntryNodeIDs, isNftablesForwardMode(node.ForwardMode), ""); err != nil {
+				return fmt.Errorf("转发 %s: %w", f.Name, err)
+			}
 			if err := h.validateForwardPortAvailabilityTx(tx, node, port, f.ID); err != nil {
 				return fmt.Errorf("转发 %s 入口端口冲突: %w", f.Name, err)
 			}
@@ -1676,7 +1686,6 @@ func (h *Handler) syncTunnelForwardsEntryPorts(tunnelID int64, entryNodeIDs []in
 		return
 	}
 
-	allowInIP := len(entryNodeIDs) == 1
 	for i := range forwards {
 		f := &forwards[i]
 		if f == nil {
@@ -1692,6 +1701,11 @@ func (h *Handler) syncTunnelForwardsEntryPorts(tunnelID int64, entryNodeIDs []in
 			continue
 		}
 
+		bindIP, err := forwardBindIP(nil, oldPorts, entryNodeIDs, false, "")
+		if err != nil {
+			result.warn(fmt.Sprintf("转发 %s: %v", f.Name, err))
+			continue
+		}
 		// Build a map of existing node → port/inIP from old records.
 		oldPortByNode := make(map[int64]forwardPortRecord)
 		for _, fp := range oldPorts {
@@ -1714,17 +1728,7 @@ func (h *Handler) syncTunnelForwardsEntryPorts(tunnelID int64, entryNodeIDs []in
 
 			// New entry node: try to follow the reference port.
 			port := h.resolvePortForNewEntryNode(nid, referencePort, f.ID)
-			inIP := ""
-			if allowInIP {
-				// For single-entry tunnels, try to preserve inIP from old records.
-				for _, fp := range oldPorts {
-					if strings.TrimSpace(fp.InIP) != "" {
-						inIP = fp.InIP
-						break
-					}
-				}
-			}
-			entries = append(entries, forwardPortReplaceEntry{NodeID: nid, Port: port, InIP: inIP})
+			entries = append(entries, forwardPortReplaceEntry{NodeID: nid, Port: port, InIP: bindIP})
 		}
 		if err := h.repo.ReplaceForwardPorts(f.ID, entries); err != nil {
 			result.warn(err.Error())
@@ -2302,6 +2306,46 @@ func (h *Handler) userTunnelUpdate(w http.ResponseWriter, r *http.Request) {
 	response.WriteJSON(w, response.OKEmpty())
 }
 
+func savedForwardBindIP(ports []forwardPortRecord) string {
+	for _, fp := range ports {
+		if ip := strings.TrimSpace(fp.InIP); ip != "" {
+			return ip
+		}
+	}
+	return ""
+}
+
+// Omission preserves the binding, including when moving a rule to a new tunnel.
+// Only the editor's explicit empty string selects the node defaults.
+func forwardBindIP(req map[string]interface{}, oldPorts []forwardPortRecord, entryNodes []int64, nft bool, family string) (string, error) {
+	ip := savedForwardBindIP(oldPorts)
+	if raw, present := req["inIp"]; present {
+		value, ok := raw.(string)
+		if !ok || (value != "" && strings.TrimSpace(value) == "") {
+			return "", errors.New("监听IP参数无效，请选择具体 IP 或默认入口IP")
+		}
+		ip = strings.TrimSpace(value)
+	}
+	if ip == "" {
+		return "", nil
+	}
+	if len(entryNodes) != 1 {
+		return "", errors.New("自定义监听IP仅支持单入口隧道")
+	}
+	if nft {
+		return "", errors.New("nftables 节点不支持自定义监听IP")
+	}
+	host := ip
+	if strings.HasPrefix(ip, "[") && strings.HasSuffix(ip, "]") {
+		host = ip[1 : len(ip)-1]
+	}
+	addr, err := netip.ParseAddr(host)
+	if err != nil || addr.Zone() != "" || addr.Unmap().IsUnspecified() {
+		return "", errors.New("请选择具体的监听IP，使用默认监听请明确选择默认入口IP")
+	}
+	return ip, validateForwardBindIP(ip, family)
+}
+
 func (h *Handler) forwardCreate(w http.ResponseWriter, r *http.Request) {
 	var req map[string]interface{}
 	if err := decodeJSON(r.Body, &req); err != nil {
@@ -2378,8 +2422,7 @@ func (h *Handler) forwardCreate(w http.ResponseWriter, r *http.Request) {
 	if port <= 0 {
 		port = 10000
 	}
-	entryNodes, _ := h.tunnelEntryNodeIDs(tunnelID)
-	isNftTunnel, _, err := h.tunnelUsesNftables(tunnelID)
+	isNftTunnel, entryNodes, err := h.tunnelUsesNftables(tunnelID)
 	if err != nil {
 		response.WriteJSON(w, response.Err(-2, err.Error()))
 		return
@@ -2390,13 +2433,9 @@ func (h *Handler) forwardCreate(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	inIp := strings.TrimSpace(asString(req["inIp"]))
-	if err := validateForwardBindIP(inIp, tunnel.ListenFamily); err != nil {
+	inIp, err := forwardBindIP(req, nil, entryNodes, isNftTunnel, tunnel.ListenFamily)
+	if err != nil {
 		response.WriteJSON(w, response.ErrDefault(err.Error()))
-		return
-	}
-	if inIp != "" && len(entryNodes) > 1 {
-		response.WriteJSON(w, response.ErrDefault("多入口隧道的转发不支持自定义监听IP"))
 		return
 	}
 	for _, nodeID := range entryNodes {
@@ -2443,7 +2482,9 @@ func (h *Handler) forwardCreate(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := h.syncForwardServices(createdForward, "UpdateService", true); err != nil {
-		_ = h.deleteForwardByID(forwardID)
+		if cleanupErr := h.deleteForwardByID(forwardID); cleanupErr != nil {
+			err = fmt.Errorf("%w，清理新增规则失败: %v", err, cleanupErr)
+		}
 		response.WriteJSON(w, response.ErrDefault(err.Error()))
 		return
 	}
@@ -2574,33 +2615,23 @@ func (h *Handler) forwardUpdate(w http.ResponseWriter, r *http.Request) {
 			port = h.pickTunnelPort(tunnelID)
 		}
 	}
-	hasInIP := false
-	inIp := ""
-	if rawInIP, ok := req["inIp"]; ok {
-		hasInIP = true
-		inIp = asString(rawInIP)
-	}
-	if err := validateForwardBindIP(inIp, tunnel.ListenFamily); err != nil {
+	inIp, err := forwardBindIP(req, oldPorts, entryNodes, isNftTunnel, tunnel.ListenFamily)
+	if err != nil {
 		response.WriteJSON(w, response.ErrDefault(err.Error()))
-		return
-	}
-	fwdEntryNodes, _ := h.tunnelEntryNodeIDs(tunnelID)
-	if hasInIP && strings.TrimSpace(inIp) != "" && len(fwdEntryNodes) > 1 {
-		response.WriteJSON(w, response.ErrDefault("多入口隧道的转发不支持自定义监听IP"))
 		return
 	}
 	// When switching tunnels, entry nodes / service base may change. We must clean up old
 	// listeners on nodes that will be removed, otherwise the old ports keep listening.
 	tunnelChanged := tunnelID != forward.TunnelID
 	oldNodeIDs := forwardPortNodeIDs(oldPorts)
-	newNodeIDs := uniqueInt64s(fwdEntryNodes)
+	newNodeIDs := uniqueInt64s(entryNodes)
 	var removedNodeIDs []int64
 	var keptNodeIDs []int64
 	if tunnelChanged {
 		removedNodeIDs = diffInt64s(oldNodeIDs, newNodeIDs)
 		keptNodeIDs = diffInt64s(oldNodeIDs, removedNodeIDs)
 	}
-	for _, nodeID := range fwdEntryNodes {
+	for _, nodeID := range entryNodes {
 		node, nodeErr := h.getNodeRecord(nodeID)
 		if nodeErr != nil {
 			continue
@@ -2628,25 +2659,20 @@ func (h *Handler) forwardUpdate(w http.ResponseWriter, r *http.Request) {
 	proxyProtocolReceive := asInt(req["proxyProtocolReceive"], forward.ProxyProtocolReceive)
 	proxyProtocolSend := asInt(req["proxyProtocolSend"], forward.ProxyProtocolSend)
 
-	if err := h.repo.UpdateForward(id, name, tunnelID, remoteAddr, strategy, now, newSpeedID, maxConn, ipMaxConn, newIPSpeedID, proxyProtocol, proxyProtocolReceive, proxyProtocolSend); err != nil {
-		response.WriteJSON(w, response.Err(-2, err.Error()))
-		return
+	entries := forwardPortEntries(entryNodes, port, inIp)
+	if _, selected := req["inIp"]; !selected && !tunnelChanged {
+		entries = buildForwardPortEntriesWithPreservedInIP(entryNodes, oldPorts, port)
 	}
-	if hasInIP {
-		err = h.replaceForwardPorts(id, tunnelID, port, inIp)
-	} else if tunnelID != forward.TunnelID {
-		err = h.replaceForwardPorts(id, tunnelID, port, "")
-	} else {
-		err = h.replaceForwardPortsPreservingInIP(id, tunnelID, port, oldPorts)
-	}
+	err = h.repo.WithForwardPorts(id, entries, func(tx *repo.Repository) error {
+		return tx.UpdateForward(id, name, tunnelID, remoteAddr, strategy, now, newSpeedID, maxConn, ipMaxConn, newIPSpeedID, proxyProtocol, proxyProtocolReceive, proxyProtocolSend)
+	})
 	if err != nil {
-		h.rollbackForwardMutation(forward, oldPorts)
 		response.WriteJSON(w, response.Err(-2, err.Error()))
 		return
 	}
 	updatedForward, err := h.getForwardRecord(id)
 	if err != nil {
-		h.rollbackForwardMutation(forward, oldPorts)
+		err = errors.Join(err, h.rollbackForwardMutation(forward, oldPorts))
 		response.WriteJSON(w, response.Err(-2, err.Error()))
 		return
 	}
@@ -2664,9 +2690,9 @@ func (h *Handler) forwardUpdate(w http.ResponseWriter, r *http.Request) {
 		time.Sleep(tunnelServiceBindRetryDelay)
 	}
 
-	syncWarnings, err := h.syncForwardServicesWithWarnings(updatedForward, "UpdateService", true)
+	syncWarnings, err := h.syncForwardServicesWithWarnings(updatedForward, "UpdateService", savedForwardBindIP(oldPorts) == "")
 	if err != nil {
-		h.rollbackForwardMutation(forward, oldPorts)
+		err = errors.Join(err, h.rollbackForwardMutation(forward, oldPorts))
 		response.WriteJSON(w, response.ErrDefault(err.Error()))
 		return
 	}
@@ -3083,6 +3109,11 @@ func (h *Handler) forwardBatchChangeTunnel(w http.ResponseWriter, r *http.Reques
 		response.WriteJSON(w, response.ErrDefault("目标隧道已禁用"))
 		return
 	}
+	nft, bctEntryNodes, err := h.tunnelUsesNftables(req.TargetTunnelID)
+	if err != nil {
+		response.WriteJSON(w, response.ErrDefault(err.Error()))
+		return
+	}
 	success := 0
 	fail := 0
 	failures := make([]batchFailureDetail, 0)
@@ -3112,13 +3143,14 @@ func (h *Handler) forwardBatchChangeTunnel(w http.ResponseWriter, r *http.Reques
 			failures = appendBatchFailureReason(failures, id, forward.Name, "转发入口端口不存在")
 			continue
 		}
-		oldNodeIDs := forwardPortNodeIDs(oldPorts)
-		port := h.repo.GetMinForwardPort(id)
-		if err := h.repo.UpdateForwardTunnel(id, req.TargetTunnelID, time.Now().UnixMilli()); err != nil {
+		bindIP, bindErr := forwardBindIP(nil, oldPorts, bctEntryNodes, nft, targetTunnel.ListenFamily)
+		if bindErr != nil {
 			fail++
-			failures = appendBatchFailure(failures, id, forward.Name, err)
+			failures = appendBatchFailure(failures, id, forward.Name, bindErr)
 			continue
 		}
+		oldNodeIDs := forwardPortNodeIDs(oldPorts)
+		port := h.repo.GetMinForwardPort(id)
 		p := 0
 		if port.Valid {
 			p = int(port.Int64)
@@ -3126,7 +3158,6 @@ func (h *Handler) forwardBatchChangeTunnel(w http.ResponseWriter, r *http.Reques
 		if p <= 0 {
 			p = h.pickTunnelPort(req.TargetTunnelID)
 		}
-		bctEntryNodes, _ := h.tunnelEntryNodeIDs(req.TargetTunnelID)
 		newNodeIDs := uniqueInt64s(bctEntryNodes)
 		removedNodeIDs := diffInt64s(oldNodeIDs, newNodeIDs)
 		keptNodeIDs := diffInt64s(oldNodeIDs, removedNodeIDs)
@@ -3158,18 +3189,16 @@ func (h *Handler) forwardBatchChangeTunnel(w http.ResponseWriter, r *http.Reques
 		if !portRangeOk {
 			fail++
 			failures = appendBatchFailure(failures, id, forward.Name, portRangeErr)
-			h.rollbackForwardMutation(forward, oldPorts)
 			continue
 		}
-		if err := h.replaceForwardPorts(id, req.TargetTunnelID, p, ""); err != nil {
-			h.rollbackForwardMutation(forward, oldPorts)
+		if err := h.moveForwardToTunnel(id, req.TargetTunnelID, bctEntryNodes, p, bindIP); err != nil {
 			fail++
 			failures = appendBatchFailure(failures, id, forward.Name, err)
 			continue
 		}
 		updatedForward, fetchErr := h.getForwardRecord(id)
 		if fetchErr != nil {
-			h.rollbackForwardMutation(forward, oldPorts)
+			fetchErr = errors.Join(fetchErr, h.rollbackForwardMutation(forward, oldPorts))
 			fail++
 			failures = appendBatchFailure(failures, id, forward.Name, fetchErr)
 			continue
@@ -3181,7 +3210,7 @@ func (h *Handler) forwardBatchChangeTunnel(w http.ResponseWriter, r *http.Reques
 			time.Sleep(tunnelServiceBindRetryDelay)
 		}
 		if err := h.syncForwardServices(updatedForward, "UpdateService", true); err != nil {
-			h.rollbackForwardMutation(forward, oldPorts)
+			err = errors.Join(err, h.rollbackForwardMutation(forward, oldPorts))
 			fail++
 			failures = appendBatchFailure(failures, id, forward.Name, err)
 			continue
@@ -5152,52 +5181,44 @@ func buildForwardPortEntriesWithPreservedInIP(entryNodeIDs []int64, oldPorts []f
 	return entries
 }
 
-func (h *Handler) replaceForwardPorts(forwardID, tunnelID int64, port int, inIp string) error {
-	entryNodes, err := h.tunnelEntryNodeIDs(tunnelID)
-	if err != nil {
-		return err
-	}
+func forwardPortEntries(entryNodes []int64, port int, inIP string) []forwardPortReplaceEntry {
 	entries := make([]forwardPortReplaceEntry, len(entryNodes))
 	for i, nid := range entryNodes {
-		entries[i] = forwardPortReplaceEntry{NodeID: nid, Port: port, InIP: inIp}
+		entries[i] = forwardPortReplaceEntry{NodeID: nid, Port: port, InIP: inIP}
 	}
-	return h.repo.ReplaceForwardPorts(forwardID, entries)
+	return entries
 }
 
-func (h *Handler) replaceForwardPortsPreservingInIP(forwardID, tunnelID int64, port int, oldPorts []forwardPortRecord) error {
-	entryNodes, err := h.tunnelEntryNodeIDs(tunnelID)
-	if err != nil {
-		return err
-	}
-	entries := buildForwardPortEntriesWithPreservedInIP(entryNodes, oldPorts, port)
-	return h.repo.ReplaceForwardPorts(forwardID, entries)
+func (h *Handler) moveForwardToTunnel(id, tunnelID int64, entryNodes []int64, port int, bindIP string) error {
+	entries := forwardPortEntries(entryNodes, port, bindIP)
+	return h.repo.WithForwardPorts(id, entries, func(tx *repo.Repository) error {
+		return tx.UpdateForwardTunnel(id, tunnelID, time.Now().UnixMilli())
+	})
 }
 
-func (h *Handler) replaceForwardPortsWithRecords(forwardID int64, ports []forwardPortRecord) error {
-	entries := make([]forwardPortReplaceEntry, len(ports))
-	for i, fp := range ports {
-		entries[i] = forwardPortReplaceEntry{NodeID: fp.NodeID, Port: fp.Port, InIP: fp.InIP}
-	}
-	return h.repo.ReplaceForwardPorts(forwardID, entries)
-}
-
-func (h *Handler) rollbackForwardMutation(oldForward *forwardRecord, oldPorts []forwardPortRecord) {
+func (h *Handler) rollbackForwardMutation(oldForward *forwardRecord, oldPorts []forwardPortRecord) error {
 	if h == nil || oldForward == nil || h.repo == nil {
-		return
+		return errors.New("无法恢复原转发配置")
 	}
-
-	h.repo.RollbackForwardFields(
-		oldForward.ID, oldForward.UserID, oldForward.UserName, oldForward.Name,
-		oldForward.TunnelID, oldForward.RemoteAddr, oldForward.Strategy, oldForward.Status,
-		oldForward.SpeedID, oldForward.MaxConn, oldForward.IPMaxConn, oldForward.IPSpeedID, oldForward.ProxyProtocol, oldForward.ProxyProtocolReceive, oldForward.ProxyProtocolSend,
-		time.Now().UnixMilli(),
-	)
-
-	if err := h.replaceForwardPortsWithRecords(oldForward.ID, oldPorts); err != nil {
-		return
+	entries := make([]forwardPortReplaceEntry, len(oldPorts))
+	for i, fp := range oldPorts {
+		entries[i] = fp
 	}
-
-	_ = h.syncForwardServices(oldForward, "UpdateService", true)
+	err := h.repo.WithForwardPorts(oldForward.ID, entries, func(tx *repo.Repository) error {
+		return tx.RollbackForwardFields(
+			oldForward.ID, oldForward.UserID, oldForward.UserName, oldForward.Name,
+			oldForward.TunnelID, oldForward.RemoteAddr, oldForward.Strategy, oldForward.Status,
+			oldForward.SpeedID, oldForward.MaxConn, oldForward.IPMaxConn, oldForward.IPSpeedID, oldForward.ProxyProtocol, oldForward.ProxyProtocolReceive, oldForward.ProxyProtocolSend,
+			time.Now().UnixMilli(),
+		)
+	})
+	if err != nil {
+		return fmt.Errorf("恢复原转发配置失败: %w", err)
+	}
+	if err := h.syncForwardServices(oldForward, "UpdateService", false); err != nil {
+		return fmt.Errorf("恢复原服务失败: %w", err)
+	}
+	return nil
 }
 
 func (h *Handler) upsertUserTunnel(req map[string]interface{}) error {

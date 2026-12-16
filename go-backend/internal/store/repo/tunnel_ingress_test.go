@@ -60,7 +60,7 @@ func TestIngressLegacySchemaAndAddressMapping(t *testing.T) {
 	exec(`INSERT INTO forward_port(forward_id,node_id,port) VALUES(1,2,30002),(1,1,30001)`)
 	check := func(want string) {
 		t.Helper()
-		got, port, err := resolveForwardIngress(r.db, 1)
+		got, port, _, err := resolveForwardIngress(r.db, 1)
 		if err != nil || got != want || port.Int64 != 30001 {
 			t.Fatalf("got %q port %v want %q err %v", got, port, want, err)
 		}

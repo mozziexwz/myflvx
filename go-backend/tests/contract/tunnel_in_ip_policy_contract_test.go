@@ -232,6 +232,21 @@ func TestIngressConflictConfirmationNodeUpdateAndBackup(t *testing.T) {
 	}
 	req["inIpMode"], req["inIp"] = "custom", "entry.example.com"
 	f.api("tunnel/update", req, nil)
+	// Both rules advertise the custom hostname. Only the surviving IPv6
+	// binding should be returned as a listener, even after the node IP changed.
+	var rows []map[string]any
+	f.api("forward/list", nil, &rows)
+	expected := map[string]string{"entry.example.com:32001": "", "entry.example.com:32002": "2001:db8::1"}
+	for _, row := range rows {
+		display, _ := row["inIp"].(string)
+		if bind, ok := expected[display]; !ok || row["bindIp"] != bind {
+			t.Fatalf("unexpected display or listener: %v", row)
+		}
+		delete(expected, display)
+	}
+	if len(expected) != 0 {
+		t.Fatalf("missing advertised endpoints: %v", expected)
+	}
 	backup, err := f.r.ExportAll()
 	if err != nil {
 		t.Fatal(err)

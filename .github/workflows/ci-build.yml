@@ -83,7 +83,8 @@ jobs:
         run: |
           go test -count=1 ./internal/proxykit/...
           go test -count=1 ./internal/store/repo/ -run 'Backup|Import|Relay'
-          go test -count=1 ./tests/contract/ -run 'TestMyflvx|Relay|RequiredChain|Ingress|ForwardOwnerNames'
+          go test -count=1 ./internal/http/handler/ -run 'NftablesRejectsExplicitForwardBind'
+          go test -count=1 ./tests/contract/ -run 'TestMyflvx|Relay|RequiredChain|Ingress|ForwardOwnerNames|ForwardBind'
 
       - name: Agent deploy command tests
         working-directory: go-gost/x

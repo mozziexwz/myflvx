@@ -110,6 +110,7 @@ interface Forward {
   tunnelName: string;
   tunnelTrafficRatio?: number;
   inIp: string;
+  bindIp: string;
   inPort: number;
   remoteAddr: string;
   interfaceName?: string;
@@ -559,6 +560,7 @@ const mapForwardApiItems = (items: ForwardApiItem[]): Forward[] => {
     tunnelName: forward.tunnelName || "",
     tunnelTrafficRatio: normalizeTunnelTrafficRatio(forward.tunnelTrafficRatio),
     inIp: forward.inIp || "",
+    bindIp: forward.bindIp || "",
     inPort: forward.inPort ?? 0,
     remoteAddr: forward.remoteAddr || "",
     strategy: typeof forward.strategy === "string" ? forward.strategy : "fifo",
@@ -1391,25 +1393,23 @@ export default function ForwardPage() {
     return map;
   }, [allTunnels, nodes]);
 
+  const currentTunnel = allTunnels.find((tunnel) => tunnel.id === form.tunnelId);
+  const isCurrentTunnelMultiEntrance = (currentTunnel?.inNodeId?.length || 0) > 1;
+  const listenFamily = currentTunnel?.listenFamily || "auto";
+  const bindingConflict = !!form.inIp && (
+    isCurrentTunnelMultiEntrance ||
+    (listenFamily !== "auto" && ingressIpFamily(form.inIp) !== listenFamily)
+  );
   const currentTunnelIpOptions = useMemo(() => {
-    if (!form.tunnelId) {
-      return [];
-    }
+    if (!form.tunnelId || isCurrentTunnelMultiEntrance) return [];
 
-    return tunnelInIpOptionMap.get(form.tunnelId) || [];
-  }, [form.tunnelId, tunnelInIpOptionMap]);
+    const options = tunnelInIpOptionMap.get(form.tunnelId) || [];
 
-  const isCurrentTunnelMultiEntrance = useMemo(() => {
-    if (!form.tunnelId) {
-      return false;
-    }
-
-    const currentTunnel = allTunnels.find(
-      (tunnel) => tunnel.id === form.tunnelId,
-    );
-
-    return (currentTunnel?.inNodeId?.length || 0) > 1;
-  }, [allTunnels, form.tunnelId]);
+    // Keep a compatible saved binding visible even if no longer advertised.
+    return form.inIp && !bindingConflict && !options.includes(form.inIp)
+      ? [form.inIp, ...options]
+      : options;
+  }, [bindingConflict, form.inIp, form.tunnelId, isCurrentTunnelMultiEntrance, tunnelInIpOptionMap]);
 
   const currentTunnelPortRange = useMemo(() => {
     if (!form.tunnelId) {
@@ -2112,7 +2112,7 @@ export default function ForwardPage() {
       name: forward.name,
       tunnelId: forward.tunnelId,
       inPort: forward.inPort,
-      inIp: tunnelInIpOptionMap.get(forward.tunnelId)?.includes(forward.inIp) ? forward.inIp : "",
+      inIp: forward.bindIp,
       remoteAddr: forward.remoteAddr.split(",").join("\n"),
       interfaceName: forward.interfaceName || "",
       strategy: forward.strategy || "fifo",
@@ -2202,24 +2202,21 @@ export default function ForwardPage() {
   // 处理隧道选择变化
   const handleTunnelChange = (tunnelId: string) => {
     const nextTunnelId = parseInt(tunnelId);
-    const options = tunnelInIpOptionMap.get(nextTunnelId) || [];
 
-    setInIpTouched(false);
-
-    setForm((prev) => {
-      const tunnelChanged = prev.tunnelId !== nextTunnelId;
-
-      return {
-        ...prev,
-        tunnelId: nextTunnelId,
-        inIp: tunnelChanged ? "" : options.includes(prev.inIp) ? prev.inIp : "",
-      };
-    });
+    setForm((prev) => ({
+      ...prev,
+      tunnelId: nextTunnelId,
+      inIp: isEdit ? prev.inIp : "",
+    }));
   };
 
   // 提交表单
   const handleSubmit = async () => {
     if (!validateForm()) return;
+    if (bindingConflict) {
+      toast.error("原监听 IP 与目标隧道不兼容，请重新选择监听 IP 或默认入口IP");
+      return;
+    }
 
     setSubmitLoading(true);
     try {
@@ -4820,13 +4817,12 @@ export default function ForwardPage() {
                   <Select
                     description={
                       isCurrentTunnelMultiEntrance
-                        ? "多入口隧道不支持自定义监听IP，使用各节点默认IP"
-                        : "从入口节点IP中选择，留空使用默认"
+                        ? "多入口隧道仅支持默认入口IP"
+                        : "选择指定地址或默认入口IP"
                     }
                     isDisabled={
                       !form.tunnelId ||
-                      currentTunnelIpOptions.length === 0 ||
-                      isCurrentTunnelMultiEntrance
+                      (currentTunnelIpOptions.length === 0 && !bindingConflict)
                     }
                     label="监听IP"
                     placeholder={
@@ -4838,11 +4834,14 @@ export default function ForwardPage() {
                             : "当前隧道入口节点暂无可选IP"
                           : "请先选择隧道"
                     }
-                    selectedKeys={[form.inIp || "__default__"]}
+                    isInvalid={bindingConflict}
+                    errorMessage={bindingConflict ? "原绑定与隧道不兼容，请重新选择" : undefined}
+                    selectedKeys={bindingConflict ? [] : [form.inIp || "__default__"]}
                     variant="bordered"
                     onSelectionChange={(keys) => {
                       const selectedKey = Array.from(keys)[0] as string;
 
+                      if (!selectedKey) return;
                       setInIpTouched(true);
 
                       setForm((prev) => ({

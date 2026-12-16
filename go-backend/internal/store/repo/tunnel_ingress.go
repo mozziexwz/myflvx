@@ -331,7 +331,7 @@ func (r *Repository) RefreshAutoTunnelInIPsForNodeTx(tx *gorm.DB, id int64) erro
 }
 
 // Join the policy and the port in one snapshot, including when a forward changes tunnels.
-func forwardIngress(db *gorm.DB, forwardID int64) ([]ForwardEntryEndpoint, sql.NullInt64, error) {
+func forwardIngress(db *gorm.DB, forwardID int64) ([]ForwardEntryEndpoint, sql.NullInt64, string, error) {
 	type row struct {
 		NodeID                                     int64
 		NodeName, ServerIP, V4, V6, BindIP, Custom sql.NullString
@@ -347,9 +347,17 @@ func forwardIngress(db *gorm.DB, forwardID int64) ([]ForwardEntryEndpoint, sql.N
 		Where("fp.forward_id = ?", forwardID).Order("ct.inx, fp.id").Scan(&rows).Error
 	out := make([]ForwardEntryEndpoint, 0)
 	if err != nil || len(rows) == 0 {
-		return out, sql.NullInt64{}, err
+		return out, sql.NullInt64{}, "", err
 	}
 	first := rows[0]
+	// The configured listener belongs to a single port row. Display addresses
+	// may be custom hostnames or expand to multiple IPs for the same row.
+	var bindIP string
+	// A legacy row can predate the single-stack policy. Do not expose
+	// disallowed addresses through the editor or silently clear them here.
+	if len(rows) == 1 && HostMatchesListenFamily(first.BindIP.String, first.Family) {
+		bindIP = strings.TrimSpace(first.BindIP.String)
+	}
 	port := sql.NullInt64{Int64: int64(first.Port), Valid: first.Port > 0}
 	seen := map[string]bool{}
 	add := func(item row, host string) {
@@ -370,7 +378,7 @@ func forwardIngress(db *gorm.DB, forwardID int64) ([]ForwardEntryEndpoint, sql.N
 			}
 			add(item, host)
 		}
-		return out, port, nil
+		return out, port, bindIP, nil
 	}
 	for _, item := range rows {
 		if a, ok := literal(item.BindIP.String); ok && HostMatchesListenFamily(a.String(), item.Family) {
@@ -381,7 +389,7 @@ func forwardIngress(db *gorm.DB, forwardID int64) ([]ForwardEntryEndpoint, sql.N
 			add(item, host)
 		}
 	}
-	return out, port, nil
+	return out, port, bindIP, nil
 }
 
 type ConflictingForwardBinding struct {
