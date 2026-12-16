@@ -35,13 +35,12 @@ func assertNewRelayTunnelEndpointAuthentication(t *testing.T, router http.Handle
 	if err != nil {
 		t.Fatal(err)
 	}
-	entry := insertContractNode(t, r, "auth-entry", "192.0.2.10", "41000-41010", "entry-management-secret", 1)
-	exit := insertContractNode(t, r, "auth-exit", "192.0.2.11", "42000-42010", "exit-management-secret", 1)
+	entry := insertContractNode(t, r, "auth-entry", "192.0.2.10", "41000-41010", "entry-management-secret", 0)
+	exit := insertContractNode(t, r, "auth-exit", "192.0.2.11", "42000-42010", "exit-management-secret", 0)
 	var mu sync.Mutex
 	var connector, receiver map[string]interface{}
 	reconnectEvents := make(chan string, 8)
-	watchReconnect := false
-	record := func(kind string, data json.RawMessage) (bool, string) {
+	record := func(kind string, data json.RawMessage, reconnected bool) (bool, string) {
 		mu.Lock()
 		defer mu.Unlock()
 		if kind == "AddChains" || kind == "UpdateChains" {
@@ -61,7 +60,7 @@ func assertNewRelayTunnelEndpointAuthentication(t *testing.T, router http.Handle
 			_ = json.Unmarshal(data, &services)
 			if len(services) > 0 {
 				receiver, _ = services[0]["handler"].(map[string]interface{})["auth"].(map[string]interface{})
-				if watchReconnect {
+				if reconnected {
 					p, _ := receiver["password"].(string)
 					select {
 					case reconnectEvents <- p:
@@ -72,10 +71,15 @@ func assertNewRelayTunnelEndpointAuthentication(t *testing.T, router http.Handle
 		}
 		return false, ""
 	}
-	stopEntry := startMockNodeSessionWithCommandRecorder(t, server.URL, "entry-management-secret", record)
+	initialSession := func(kind string, data json.RawMessage) (bool, string) {
+		return record(kind, data, false)
+	}
+	stopEntry := startMockNodeSessionWithCommandRecorder(t, server.URL, "entry-management-secret", initialSession)
 	defer stopEntry()
-	stopExit := startMockNodeSessionWithCommandRecorder(t, server.URL, "exit-management-secret", record)
+	stopExit := startMockNodeSessionWithCommandRecorder(t, server.URL, "exit-management-secret", initialSession)
 	defer stopExit()
+	waitNodeStatus(t, r, entry, 1)
+	waitNodeStatus(t, r, exit, 1)
 	payload := map[string]interface{}{"name": "authenticated-new-tunnel", "type": 2, "inNodeId": []map[string]interface{}{{"nodeId": entry, "protocol": "tls"}}, "outNodeId": []map[string]interface{}{{"nodeId": exit, "protocol": "tls"}}}
 	body, _ := json.Marshal(payload)
 	req := httptest.NewRequest(http.MethodPost, "/api/v1/tunnel/create", bytes.NewReader(body))
@@ -137,11 +141,17 @@ func assertNewRelayTunnelEndpointAuthentication(t *testing.T, router http.Handle
 		t.Fatal("topology reapply lost or changed persisted endpoint authentication")
 	}
 
-	watchReconnect = true
 	mu.Unlock()
+
+	// Dial completes at the WebSocket handshake, before the server registers
+	// the new session and commits its status. Only count the replacement peer.
 	stopExit()
-	stopReconnected := startMockNodeSessionWithCommandRecorder(t, server.URL, "exit-management-secret", record)
+	waitNodeStatus(t, r, exit, 0)
+	stopReconnected := startMockNodeSessionWithCommandRecorder(t, server.URL, "exit-management-secret", func(kind string, data json.RawMessage) (bool, string) {
+		return record(kind, data, true)
+	})
 	defer stopReconnected()
+	waitNodeStatus(t, r, exit, 1)
 	// Request reconciliation explicitly rather than waiting for the production
 	// reconnect debounce (30 seconds). This crosses the same HTTP/command seam.
 	redeployBody, _ := json.Marshal(map[string]interface{}{"ids": []int64{listed.Data[0].ID}})
@@ -149,7 +159,13 @@ func assertNewRelayTunnelEndpointAuthentication(t *testing.T, router http.Handle
 	redeployReq.Header.Set("Authorization", token)
 	redeployRes := httptest.NewRecorder()
 	router.ServeHTTP(redeployRes, redeployReq)
-	assertCode(t, redeployRes, 0)
+	var redeployed struct {
+		Code int
+		Data struct{ SuccessCount, FailCount int }
+	}
+	if err := json.Unmarshal(redeployRes.Body.Bytes(), &redeployed); err != nil || redeployed.Code != 0 || redeployed.Data.SuccessCount != 1 || redeployed.Data.FailCount != 0 {
+		t.Fatalf("relay redeploy did not succeed: %s", redeployRes.Body.String())
+	}
 
 	select {
 	case password := <-reconnectEvents:
