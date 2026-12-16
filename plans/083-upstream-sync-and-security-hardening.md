@@ -2,7 +2,7 @@
 
 > **文档性质**：供后续接手执行者（开发者 / 新会话 Agent）直接按阶段实施的完整交接计划。  
 > **制定时间**：2026-12-16  
-> **当前状态**：阶段 A 本地验收通过，原始基线保留供对照。
+> **当前状态**：阶段 A 已推送（1548c29），阶段 B 验收中。
 
 ---
 
@@ -244,13 +244,13 @@ cmd /c "npm audit --omit=dev"
 - [x] **A4-3**：升级 Node.js `22.23.4` → `22.24.0`（`.node-version` + `vite-frontend/Dockerfile`）并处理前端生产依赖漏洞
 - [x] **A5-1**：移植 `3.0.1-rc10`（#571 监控页实时状态统一与防过期请求覆盖）
 - [x] **A5-2**：移植 `3.0.1-rc13`（#576）中的改名后转发用户名同步（#574）、超 10 用户截断修复及 PG 备份序列事务锁改进
-- [ ] **A 验收**：通过 Go 后端/Agent 全量测试、race 检查、Linux 交叉编译与前端生产构建，提交并推送阶段 A
+- [x] **A 验收**：通过 Go 后端/Agent 全量测试、race 检查、Linux 交叉编译与前端生产构建，提交并推送阶段 A
 
 ### 阶段 B：Relay 逐跳认证与缺链 Fail-Closed（`rc8` + `rc12` + `rc15`）
-- [ ] **B1**：合并 `3.0.1-rc8`（#569）后端、模型与 `go-gost/x/chain` 的 relay 认证与 `chain.strict` 逻辑
-- [ ] **B2**：合并 `3.0.1-rc12`（#573 SQLite 旧库 `relay_auth_mode` 幂等迁移）与 `3.0.1-rc15`（#579 PG 链角色文本编码）
-- [ ] **B3**：适配 `myflvx` 增强版中转（`enhanced_relay.go`）、`2.2.13` 隧道策略与三格式备份兼容性（不修改 `backup_alpha4.go`、不导出私有凭据）
-- [ ] **B4**：同步 `tunnel.tsx` 必要的 relay pending/认证状态提示，保持 `alpha4` UI 风格
+- [x] **B1**：合并 `3.0.1-rc8`（#569）后端、模型与 `go-gost/x/chain` 的 relay 认证与 `chain.strict` 逻辑
+- [x] **B2**：合并 `3.0.1-rc12`（#573 SQLite 旧库 `relay_auth_mode` 幂等迁移）与 `3.0.1-rc15`（#579 PG 链角色文本编码）
+- [x] **B3**：适配 `myflvx` 增强版中转（`enhanced_relay.go`）、`2.2.13` 隧道策略与三格式备份兼容性（不修改 `backup_alpha4.go`、不导出私有凭据）
+- [x] **B4**：同步 `tunnel.tsx` 必要的 relay pending/认证状态提示，保持 `alpha4` UI 风格
 - [ ] **B 验收**：通过 SQLite 旧库迁移、relay 认证契约、备份兼容回归与 `go-gost/x/chain` 测试，提交并推送阶段 B
 
 ### 阶段 C：融合 `3.0.1-rc17`（#586 显式监听 IP `bindIp`）
@@ -271,3 +271,9 @@ cmd /c "npm audit --omit=dev"
 - Go 1.26.12 三模块全量测试及 vet 通过。后端 handler、repo、contract 的 race 通过。Linux amd64/arm64 共四个构建产物实测 DefaultGODEBUG=multipathtcp=0。原有转发重试契约将上线重部署误计入更新操作，现单独等待模拟节点注册后测试，保持原断言，连续 15 次通过。
 - QEMU 隔离 Linux 中执行 socket 测试，含 OpenRC 脱离进程组、启动失败和回滚。使用模拟服务管理器，未操作真实节点。校验使用独立暂存文件，校验源仍由面板下发。临时 PostgreSQL 16 通过改名、备份并发/回滚和增强表序列测试。
 - Node 22.24.0 构建通过。Router 6.30.6 仍有告警，现有 BrowserRouter、Routes 和导航 API 可直接使用 7.18.7。生产审计 5 → 0，全量剩 PWA/Workbox 构建链 4 项中危。仓库忽略 package-lock.json，未强制跟踪本地锁文件。浏览器用本地模拟 HTTP/WS 验证登录跳转、请求中在线事件优先、后续离线快照纠偏，以及第 13 名用户新增后列表完整。
+
+### 阶段 B（2026-12-16）
+
+- 移植 rc8、rc12、rc15，保留单栈准入、入口变更冲突确认、部分失败反馈和增强版中转。上游旧库用例覆盖 schema_version 0、6、7，旧自定义入口按 2.2.13 规则同时迁移。认证策略由面板决定，旧 Relay 保留 legacy，新建和直连转 Relay 采用 required。
+- SQLite、独立 PostgreSQL 16 旧库重复启动、认证与备份测试通过。增强中转在直连和认证隧道下均验证创建、更新、删除。三格式旧隧道往返通过。增强版及原版 3.x 配置保留 required 标记但不带私有凭据，无法单靠 JSON 恢复认证隧道。alpha4 不支持此标记，禁止将认证隧道静默导出为未认证隧道。
+- 隔离 Linux 运行 chain 全套用例，含认证、缺链拒绝、缺跳恢复、TCP/TLS/KCP 传输。浏览器使用模拟接口确认认证/兼容模式和入口标识同时显示。升级与回退边界见 README。CI 仅扩充测试范围，触发条件不变。

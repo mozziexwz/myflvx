@@ -202,18 +202,18 @@ const BACKUP_FORMAT_OPTIONS: {
     value: "full",
     label: "增强版完整格式",
     description:
-      "包含所选的全部数据。勾选了增强版数据时，原版 FLVX 无法导入该文件。",
+      "保留增强版配置，不含逐跳认证凭据。恢复认证隧道须使用完整数据库备份。",
   },
   {
     value: "upstream",
     label: "兼容原版 FLVX 3.x",
-    description: "不包含增强版数据，可以导入原版 FLVX 最新版本。",
+    description: "不含增强版数据、入口协议栈策略和指定监听 IP。恢复逐跳认证隧道须使用完整数据库备份。",
   },
   {
     value: "alpha4",
     label: "兼容原版 FLVX 2.2.0-alpha4",
     description:
-      "不包含增强版数据，并去掉 alpha4 不认识的字段（每 IP 限制、Proxy Protocol 等），可以导入原版 2.2.0-alpha4。",
+      "不含增强版数据和新版字段。若包含逐跳认证隧道，请取消选择隧道。",
   },
 ];
 
@@ -797,8 +797,8 @@ export default function ConfigPage() {
       await exportBackup(exportTypes, exportFormat);
       toast.success("导出成功");
       setExportSelectorOpen(false);
-    } catch {
-      toast.error("导出失败，请重试");
+    } catch (error) {
+      toast.error(error instanceof Error ? error.message : "导出失败，请重试");
     } finally {
       setExporting(false);
     }

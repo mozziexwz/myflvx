@@ -156,11 +156,32 @@ func convertBackupFormat(data *repo.BackupData, format string) (interface{}, err
 	case "", "full":
 		return data, nil
 	case "upstream":
+		// Older 3.x importers reject unknown fields. Preserve the required
+		// policy on authenticated relays so it cannot silently be downgraded.
+		for i := range data.Tunnels {
+			t := &data.Tunnels[i]
+			t.InIPMode, t.ListenFamily = "", ""
+			if t.RelayAuthMode == "legacy" {
+				t.RelayAuthMode = ""
+			}
+		}
+		for _, f := range data.Forwards {
+			if f.ForwardPorts != nil {
+				for i := range *f.ForwardPorts {
+					(*f.ForwardPorts)[i].InIP = ""
+				}
+			}
+		}
 		data.ProxyNodes = nil
 		data.Subscriptions = nil
 		data.ProxyDeploys = nil
 		return data, nil
 	case "alpha4":
+		for _, t := range data.Tunnels {
+			if t.RelayAuthMode == "required" {
+				return nil, fmt.Errorf("alpha4 无法保留逐跳认证，请取消选择隧道或使用完整数据库备份")
+			}
+		}
 		data.ProxyNodes = nil
 		data.Subscriptions = nil
 		data.ProxyDeploys = nil

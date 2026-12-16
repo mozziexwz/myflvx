@@ -1006,27 +1006,53 @@ func TestMyflvxDeployRunsThroughNodeAgent(t *testing.T) {
 }
 
 func TestMyflvxTunnelRelayCreatesForwardAndRelayNode(t *testing.T) {
+	for _, mode := range []string{"direct", "required"} {
+		t.Run(mode, func(t *testing.T) { checkMyflvxRelayLifecycle(t, mode) })
+	}
+}
+
+func checkMyflvxRelayLifecycle(t *testing.T, mode string) {
+	t.Helper()
 	secret := "myflvx-relay-secret"
 	router, r := setupContractRouter(t, secret)
 	admin := tokenFor(t, 1, "admin_user", 0, secret)
-	now := time.Now().UnixMilli()
+	var tunnelID int64
+	if mode == "required" {
+		entry := insertMyflvxNode(t, r, "relay-entry", "relay-node-secret", "198.51.100.20")
+		exit := insertMyflvxNode(t, r, "relay-exit", "relay-exit-secret", "198.51.100.21")
+		server := httptest.NewServer(router)
+		defer server.Close()
+		defer startMockNodeSession(t, server.URL, "relay-node-secret")()
+		defer startMockNodeSession(t, server.URL, "relay-exit-secret")()
+		mustAPI(t, router, admin, "/api/v1/tunnel/create", map[string]any{
+			"name": "香港入口", "type": 2,
+			"inNodeId":  []map[string]any{{"nodeId": entry, "protocol": "tls", "port": 32001}},
+			"outNodeId": []map[string]any{{"nodeId": exit, "protocol": "tls", "port": 32002}},
+		}, nil)
+		tunnelID = int64(mustQueryInt(t, r, "SELECT id FROM tunnel WHERE name = ?", "香港入口"))
+		if got := mustQueryString(t, r, "SELECT relay_auth_mode FROM tunnel WHERE id = ?", tunnelID); got != mode {
+			t.Fatalf("unexpected mode %s", got)
+		}
+	} else {
+		now := time.Now().UnixMilli()
 
-	if err := r.DB().Exec(`INSERT INTO tunnel(name, traffic_ratio, type, protocol, flow, created_time, updated_time, status, in_ip, inx)
+		if err := r.DB().Exec(`INSERT INTO tunnel(name, traffic_ratio, type, protocol, flow, created_time, updated_time, status, in_ip, inx)
 		VALUES('香港入口', 1.0, 1, 'tls', 99999, ?, ?, 1, NULL, 0)`, now, now).Error; err != nil {
-		t.Fatalf("insert tunnel: %v", err)
-	}
-	tunnelID := mustLastInsertID(t, r, "tunnel")
-	nodeID := insertMyflvxNode(t, r, "relay-entry", "relay-node-secret", "198.51.100.20")
-	if err := r.DB().Exec(`INSERT INTO chain_tunnel(tunnel_id, chain_type, node_id, port, strategy, inx, protocol) VALUES(?, 1, ?, 32001, 'round', 1, 'tls')`, tunnelID, nodeID).Error; err != nil {
-		t.Fatalf("insert chain_tunnel: %v", err)
-	}
+			t.Fatalf("insert tunnel: %v", err)
+		}
+		tunnelID = mustLastInsertID(t, r, "tunnel")
+		nodeID := insertMyflvxNode(t, r, "relay-entry", "relay-node-secret", "198.51.100.20")
+		if err := r.DB().Exec(`INSERT INTO chain_tunnel(tunnel_id, chain_type, node_id, port, strategy, inx, protocol) VALUES(?, 1, ?, 32001, 'round', 1, 'tls')`, tunnelID, nodeID).Error; err != nil {
+			t.Fatalf("insert chain_tunnel: %v", err)
+		}
 
-	server := httptest.NewServer(router)
-	defer server.Close()
-	stop := startMockNodeSession(t, server.URL, "relay-node-secret")
-	defer stop()
-	time.Sleep(200 * time.Millisecond)
+		server := httptest.NewServer(router)
+		defer server.Close()
+		stop := startMockNodeSession(t, server.URL, "relay-node-secret")
+		defer stop()
+		time.Sleep(200 * time.Millisecond)
 
+	}
 	var created struct {
 		ID int64 `json:"id"`
 	}
@@ -1187,5 +1213,54 @@ func TestMyflvxDragSortOrders(t *testing.T) {
 	mustAPI(t, router, admin, "/api/v1/deploy/list", map[string]interface{}{}, &deploys)
 	if deploys[2].Name != "排序C-新" {
 		t.Fatalf("deployment name should follow the node name: %+v", deploys[2])
+	}
+}
+
+func TestMyflvxRelayBackupCompatibility(t *testing.T) {
+	const secret = "backup-policy-test"
+	router, r := setupContractRouter(t, secret)
+	admin := tokenFor(t, 1, "admin_user", 0, secret)
+	if err := r.DB().Create(&model.Tunnel{ID: 72, Name: "legacy", Type: 2, Protocol: "tls", Status: 1, InIPMode: "auto", ListenFamily: "v6"}).Error; err != nil {
+		t.Fatal(err)
+	}
+	export := func(format string) []byte {
+		body, _ := json.Marshal(map[string]any{"format": format, "types": []string{"tunnels"}})
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/backup/export", bytes.NewReader(body))
+		req.Header.Set("Authorization", admin)
+		res := httptest.NewRecorder()
+		router.ServeHTTP(res, req)
+		return res.Body.Bytes()
+	}
+	for _, format := range []string{"full", "upstream", "alpha4"} {
+		t.Run(format, func(t *testing.T) {
+			raw := export(format)
+			if format != "full" && (bytes.Contains(raw, []byte("relayAuthMode")) || bytes.Contains(raw, []byte("listenFamily")) || bytes.Contains(raw, []byte("inIpMode"))) {
+				t.Fatal("legacy format contains incompatible policy fields")
+			}
+			if format == "alpha4" {
+				dec := json.NewDecoder(bytes.NewReader(raw))
+				dec.DisallowUnknownFields()
+				if err := dec.Decode(&model.Alpha4BackupData{}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var data map[string]any
+			if err := json.Unmarshal(raw, &data); err != nil {
+				t.Fatal(err)
+			}
+			data["types"] = []string{"tunnels"}
+			target, db := setupContractRouter(t, secret)
+			mustAPI(t, target, admin, "/api/v1/backup/import", data, nil)
+			got, err := db.GetTunnelRecord(72)
+			if err != nil || got == nil || got.RelayAuthMode != "legacy" || (format == "full" && got.ListenFamily != "v6") {
+				t.Fatalf("unexpected restored tunnel: %+v %v", got, err)
+			}
+		})
+	}
+	if err := r.SetTunnelRelayAuthModeTx(r.DB(), 72, "required"); err != nil {
+		t.Fatal(err)
+	}
+	if raw := export("alpha4"); !bytes.Contains(raw, []byte("无法保留逐跳认证")) || bytes.Contains(raw, []byte("tunnels")) {
+		t.Fatal("alpha4 must not silently downgrade a required relay")
 	}
 }

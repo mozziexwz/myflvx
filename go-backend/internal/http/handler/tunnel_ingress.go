@@ -123,10 +123,12 @@ type ingressFailure struct {
 }
 
 type ingressApplyResult struct {
-	AppliedCount int              `json:"appliedCount"`
-	Partial      bool             `json:"partial"`
-	FailedNodes  []ingressFailure `json:"failedNodes"`
-	Warnings     []string         `json:"warnings"`
+	RuntimeStatus string           `json:"runtimeStatus,omitempty"`
+	TunnelID      int64            `json:"tunnelId,omitempty"`
+	AppliedCount  int              `json:"appliedCount"`
+	Partial       bool             `json:"partial"`
+	FailedNodes   []ingressFailure `json:"failedNodes"`
+	Warnings      []string         `json:"warnings"`
 }
 
 func (result *ingressApplyResult) warn(reason string) {

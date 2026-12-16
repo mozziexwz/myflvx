@@ -396,6 +396,13 @@ export const exportBackup = async (
     },
   );
 
+  // API errors use HTTP 200 too. Never save an error envelope as a backup.
+  if (!response.headers["content-disposition"]) {
+    const payload = JSON.parse(await response.data.text());
+    if (payload.code !== undefined) {
+      throw new Error(payload.msg || "导出失败");
+    }
+  }
   const url = window.URL.createObjectURL(new Blob([response.data]));
   const link = document.createElement("a");
 

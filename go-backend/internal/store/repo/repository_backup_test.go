@@ -1,6 +1,8 @@
 package repo
 
 import (
+	"bytes"
+	"encoding/json"
 	"path/filepath"
 	"testing"
 	"time"
@@ -249,5 +251,41 @@ func assertConfigValue(t *testing.T, r *Repository, name, want string) {
 	}
 	if cfg == nil || cfg.Value != want {
 		t.Fatalf("expected config %s=%q, got %+v", name, want, cfg)
+	}
+}
+
+func TestBackupPreservesRelayPolicyWithoutEndpointCredentials(t *testing.T) {
+	r, err := Open(filepath.Join(t.TempDir(), "relay.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer r.Close()
+	legacy := &model.BackupData{Tunnels: []model.TunnelBackup{{ID: 11, Name: "legacy", Type: 2, Protocol: "tls", Status: 1}}}
+	if _, err := r.Import(legacy, []string{"tunnels"}); err != nil {
+		t.Fatal(err)
+	}
+	row, err := r.GetTunnelRecord(11)
+	if err != nil || row == nil || row.RelayAuthMode != "legacy" {
+		t.Fatalf("legacy import: %+v %v", row, err)
+	}
+	if err := r.SetTunnelRelayAuthModeTx(r.DB(), 11, "required"); err != nil {
+		t.Fatal(err)
+	}
+	c, err := r.RelayEndpointCredentials(nil, 11, 31, 3, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	backup, err := r.ExportAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(backup)
+	if err != nil || bytes.Contains(raw, []byte(c.Username)) || bytes.Contains(raw, []byte(c.Password)) || len(backup.Tunnels) != 1 || backup.Tunnels[0].RelayAuthMode != "required" {
+		t.Fatal("relay policy lost or credentials disclosed")
+	}
+	for _, data := range []*model.BackupData{legacy, backup} {
+		if _, err := r.Import(data, []string{"tunnels"}); err == nil {
+			t.Fatal("allowed configuration-only overwrite of authenticated tunnel")
+		}
 	}
 }

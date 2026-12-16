@@ -82,12 +82,12 @@ jobs:
       - name: Subscription, relay, deploy and backup tests
         run: |
           go test -count=1 ./internal/proxykit/...
-          go test -count=1 ./internal/store/repo/ -run 'Backup|Import'
-          go test -count=1 ./tests/contract/ -run 'TestMyflvx'
+          go test -count=1 ./internal/store/repo/ -run 'Backup|Import|Relay'
+          go test -count=1 ./tests/contract/ -run 'TestMyflvx|Relay|RequiredChain|Ingress|ForwardOwnerNames'
 
       - name: Agent deploy command tests
         working-directory: go-gost/x
-        run: go test -count=1 ./socket/ -run 'Mihomo'
+        run: go test -count=1 ./socket/ ./chain/ ./handler/http/
 
   backend-postgres-contract:
     name: Go Backend PostgreSQL Contract
@@ -124,7 +124,7 @@ jobs:
       - name: Run PostgreSQL contract test
         env:
           FLVX_POSTGRES_TEST_DSN: 'postgres://flux_test:flux_test_pass@127.0.0.1:5432/flux_test?sslmode=disable'
-        run: go test ./tests/contract -run TestPostgresNodeCreateRepairsMissingIDDefaultContract -count=1
+        run: go test ./tests/contract -run 'TestPostgres|TestForwardOwnerNames' -count=1
 
   agent:
     name: Build Agent

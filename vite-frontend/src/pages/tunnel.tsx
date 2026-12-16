@@ -104,6 +104,7 @@ interface ChainTunnel {
 }
 
 interface Tunnel {
+  relayAuthMode?: "required" | "legacy";
   inIpMode?: InIpMode;
   listenFamily?: ListenFamily;
   id: number;
@@ -184,6 +185,11 @@ function IngressBadges({ tunnel }: { tunnel: Tunnel }) {
       <Chip size="sm" variant="flat">
         {tunnel.listenFamily === "v6" ? "仅 IPv6" : tunnel.listenFamily === "v4" ? "仅 IPv4" : "双栈"}
       </Chip>
+      {tunnel.type === 2 && tunnel.relayAuthMode && (
+        <Chip size="sm" variant="flat" color={tunnel.relayAuthMode === "required" ? "success" : "warning"}>
+          {tunnel.relayAuthMode === "required" ? "逐跳认证" : "兼容模式"}
+        </Chip>
+      )}
       {tunnel.inIpMode === "custom" && <Chip size="sm" variant="flat">手动</Chip>}
     </span>
   );
@@ -782,6 +788,11 @@ export default function TunnelPage() {
       if (response.code === 0) {
         if (response.data?.partial || response.data?.failedNodes?.length || response.data?.warnings?.length) {
           setPartialResult(response.data);
+        } else if (response.data?.runtimeStatus === "pending") {
+          toast(response.msg || "配置已保存，部分节点运行时待同步", {
+            icon: "⚠️",
+            duration: 6000,
+          });
         } else {
           toast.success(isEdit ? "更新成功" : "创建成功");
         }

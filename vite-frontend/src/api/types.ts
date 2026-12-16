@@ -48,6 +48,7 @@ export type ListenFamily = "auto" | "v4" | "v6";
 export type InIpMode = "auto" | "custom";
 
 export interface TunnelMutationResult {
+  runtimeStatus?: "pending";
   conflicts?: { forwardId: number; name: string; inIp: string }[];
   partial?: boolean;
   appliedCount?: number;
@@ -56,6 +57,7 @@ export interface TunnelMutationResult {
 }
 
 export interface TunnelApiItem {
+  relayAuthMode?: "required" | "legacy";
   inIpMode?: InIpMode | "";
   listenFamily?: ListenFamily | "";
   id: number;
