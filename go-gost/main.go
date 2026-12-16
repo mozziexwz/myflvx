@@ -84,7 +84,7 @@ func worker(id int, args []string, ctx *context.Context, ret *int) {
 	}
 }
 
-func init() {
+func parseFlags() {
 	var printVersion bool
 
 	flag.Var(&services, "L", "service list")
@@ -106,6 +106,8 @@ func init() {
 }
 
 func main() {
+	parseFlags()
+
 	// 加载配置文件
 	config, err := LoadConfig("config.json")
 	if err != nil {

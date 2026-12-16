@@ -209,18 +209,7 @@ func (h *httpHandler) handleRequest(ctx context.Context, conn net.Conn, req *htt
 	}
 	ro.Network = network
 
-	// Try to get the actual host.
-	// Compatible with GOST 2.x.
-	if v := req.Header.Get("Gost-Target"); v != "" {
-		if h, err := h.decodeServerName(v); err == nil {
-			req.Host = h
-		}
-	}
-	if v := req.Header.Get("X-Gost-Target"); v != "" {
-		if h, err := h.decodeServerName(v); err == nil {
-			req.Host = h
-		}
-	}
+	h.applyTarget(req)
 
 	addr := req.Host
 	if _, port, _ := net.SplitHostPort(addr); port == "" {
@@ -809,6 +798,21 @@ func (h *httpHandler) copyWebsocketFrame(w io.Writer, r io.Reader, buf *bytes.Bu
 	}
 
 	return nil
+}
+
+// Keep the policy target and the HTTP transport destination in sync.
+// X-Gost-Target takes precedence when both legacy headers are valid.
+func (h *httpHandler) applyTarget(req *http.Request) {
+	for _, key := range []string{"Gost-Target", "X-Gost-Target"} {
+		if v := req.Header.Get(key); v != "" {
+			if target, err := h.decodeServerName(v); err == nil {
+				req.Host = target
+				if req.URL != nil {
+					req.URL.Host = target
+				}
+			}
+		}
+	}
 }
 
 func (h *httpHandler) decodeServerName(s string) (string, error) {

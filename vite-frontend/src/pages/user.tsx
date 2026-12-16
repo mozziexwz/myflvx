@@ -631,7 +631,7 @@ export default function UserPage() {
           pagination.current === 1 &&
           !searchKeyword.trim()
         ) {
-          setUsers((prev) => [responseUser, ...prev].slice(0, pagination.size));
+          setUsers((prev) => [responseUser, ...prev]);
           setPagination((prev) => ({ ...prev, total: prev.total + 1 }));
         } else {
           await loadUsers();

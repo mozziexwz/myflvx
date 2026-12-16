@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"path/filepath"
 	"sort"
 	"strings"
 	"sync"
@@ -17,8 +18,12 @@ import (
 	"github.com/gorilla/websocket"
 
 	"go-backend/internal/auth"
+	httpserver "go-backend/internal/http"
+	"go-backend/internal/http/handler"
 	"go-backend/internal/http/response"
 	"go-backend/internal/security"
+	"go-backend/internal/store/repo"
+	"go-backend/internal/ws"
 )
 
 func TestForwardCreateRollbackWhenLimiterDispatchFailsContract(t *testing.T) {
@@ -541,7 +546,17 @@ func TestBatchAssignInsertRollbackWhenLimiterDispatchFailsContract(t *testing.T)
 
 func TestTunnelUpdateRecoversFromAddressInUseContract(t *testing.T) {
 	secret := "contract-jwt-secret"
-	router, r := setupContractRouter(t, secret)
+	r, err := repo.Open(filepath.Join(t.TempDir(), "contract.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = r.Close() })
+	h := handler.New(r, secret)
+	// Count only the update's retry. Background reconnect reconciliation can
+	// otherwise see the new relay topology and consume the injected bind error.
+	online := make(chan int64, 2)
+	h.WebSocketHandler().(*ws.Server).SetNodeOnlineHook(func(id int64) { online <- id })
+	router := httpserver.NewRouter(h, secret)
 	server := httptest.NewServer(router)
 	defer server.Close()
 
@@ -620,6 +635,14 @@ func TestTunnelUpdateRecoversFromAddressInUseContract(t *testing.T) {
 		return false, ""
 	})
 	defer stopExit()
+	for pending := map[int64]bool{entryNodeID: true, exitNodeID: true}; len(pending) > 0; {
+		select {
+		case id := <-online:
+			delete(pending, id)
+		case <-time.After(3 * time.Second):
+			t.Fatalf("mock nodes did not connect: %v", pending)
+		}
+	}
 	waitNodeStatus(t, r, entryNodeID, 1)
 	waitNodeStatus(t, r, exitNodeID, 1)
 

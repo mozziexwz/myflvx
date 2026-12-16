@@ -2,7 +2,7 @@
 
 > **文档性质**：供后续接手执行者（开发者 / 新会话 Agent）直接按阶段实施的完整交接计划。  
 > **制定时间**：2026-12-16  
-> **当前状态**：仅完成只读审计与方案制定，尚未修改任何业务代码。
+> **当前状态**：阶段 A 本地验收通过，原始基线保留供对照。
 
 ---
 
@@ -236,14 +236,14 @@ cmd /c "npm audit --omit=dev"
 ## 五、执行任务清单（完成后逐项勾选）
 
 ### 阶段 A：基础安全加固、运行时/依赖升级与低冲突修复
-- [ ] **A1**：`go-gost` 与 `go-backend` 默认禁用 MPTCP（`godebug multipathtcp=0`，缓解 `CVE-2026-98432`）并补充测试验证
-- [ ] **A2**：移植 `Sagit-chu/flvx` `3.0.1-rc9`（#570 Agent 校验 Fail-Closed + OpenRC helper/回滚），保留 `mihomo_script` 与 `caps=ipv6only`
-- [ ] **A3**：定点修复 `go-gost/x/handler/http/handler.go` `Gost-Target` / `X-Gost-Target` 同步 `req.URL.Host`（`dd65d46`）并补单测
-- [ ] **A4-1**：升级 Go 运行时 `1.26.10` → `1.26.12`（三份 `go.mod` + `go-backend/Dockerfile`）
-- [ ] **A4-2**：升级 Go 安全与核心依赖（`x/crypto`、`x/net`、`quic-go v0.59.1`、`grpc`、`pion/dtls v3.1.13`、`proxyparser v0.5.7`）并跑全量单测
-- [ ] **A4-3**：升级 Node.js `22.23.4` → `22.24.0`（`.node-version` + `vite-frontend/Dockerfile`）并处理前端生产依赖漏洞
-- [ ] **A5-1**：移植 `3.0.1-rc10`（#571 监控页实时状态统一与防过期请求覆盖）
-- [ ] **A5-2**：移植 `3.0.1-rc13`（#576）中的改名后转发用户名同步（#574）、超 10 用户截断修复及 PG 备份序列事务锁改进
+- [x] **A1**：`go-gost` 与 `go-backend` 默认禁用 MPTCP（`godebug multipathtcp=0`，缓解 `CVE-2026-98432`）并补充测试验证
+- [x] **A2**：移植 `Sagit-chu/flvx` `3.0.1-rc9`（#570 Agent 校验 Fail-Closed + OpenRC helper/回滚），保留 `mihomo_script` 与 `caps=ipv6only`
+- [x] **A3**：定点修复 `go-gost/x/handler/http/handler.go` `Gost-Target` / `X-Gost-Target` 同步 `req.URL.Host`（`dd65d46`）并补单测
+- [x] **A4-1**：升级 Go 运行时 `1.26.10` → `1.26.12`（三份 `go.mod` + `go-backend/Dockerfile`）
+- [x] **A4-2**：升级 Go 安全与核心依赖（`x/crypto`、`x/net`、`quic-go v0.59.1`、`grpc`、`pion/dtls v3.1.13`、`proxyparser v0.5.7`）并跑全量单测
+- [x] **A4-3**：升级 Node.js `22.23.4` → `22.24.0`（`.node-version` + `vite-frontend/Dockerfile`）并处理前端生产依赖漏洞
+- [x] **A5-1**：移植 `3.0.1-rc10`（#571 监控页实时状态统一与防过期请求覆盖）
+- [x] **A5-2**：移植 `3.0.1-rc13`（#576）中的改名后转发用户名同步（#574）、超 10 用户截断修复及 PG 备份序列事务锁改进
 - [ ] **A 验收**：通过 Go 后端/Agent 全量测试、race 检查、Linux 交叉编译与前端生产构建，提交并推送阶段 A
 
 ### 阶段 B：Relay 逐跳认证与缺链 Fail-Closed（`rc8` + `rc12` + `rc15`）
@@ -263,3 +263,11 @@ cmd /c "npm audit --omit=dev"
 - [ ] **D1（可选）**：评估并移植 `3.0.1-rc11`（#572 面板自升级持久化任务，仓库指向 `mozziexwz/myflvx`）
 - [ ] **D2（可选）**：评估并移植 `3.0.1-rc16`（#584 原子端口预留与顺序分配，剔除商业授权逻辑）
 - [ ] **D3（可选）**：评估是否引入 `3.0.1-rc14`（#577 批量下发流式进度）与 `3.0.1-rc13` 用户/限速排序 UI
+
+## 六、执行记录
+
+### 阶段 A（2026-12-16）
+
+- Go 1.26.12 三模块全量测试及 vet 通过。后端 handler、repo、contract 的 race 通过。Linux amd64/arm64 共四个构建产物实测 DefaultGODEBUG=multipathtcp=0。原有转发重试契约将上线重部署误计入更新操作，现单独等待模拟节点注册后测试，保持原断言，连续 15 次通过。
+- QEMU 隔离 Linux 中执行 socket 测试，含 OpenRC 脱离进程组、启动失败和回滚。使用模拟服务管理器，未操作真实节点。校验使用独立暂存文件，校验源仍由面板下发。临时 PostgreSQL 16 通过改名、备份并发/回滚和增强表序列测试。
+- Node 22.24.0 构建通过。Router 6.30.6 仍有告警，现有 BrowserRouter、Routes 和导航 API 可直接使用 7.18.7。生产审计 5 → 0，全量剩 PWA/Workbox 构建链 4 项中危。仓库忽略 package-lock.json，未强制跟踪本地锁文件。浏览器用本地模拟 HTTP/WS 验证登录跳转、请求中在线事件优先、后续离线快照纠偏，以及第 13 名用户新增后列表完整。
