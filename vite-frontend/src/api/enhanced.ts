@@ -287,13 +287,11 @@ export interface DeployParams {
   mieruPassword?: string;
   mieruLowEntropy?: string;
   sudokuPort?: number;
-  sudokuKeyMode?: "psk" | "pair" | string;
   sudokuKey?: string;
   sudokuServerKey?: string;
   sudokuTable?: string;
-  sudokuPadding?: string;
-  sudokuPureDownlink: boolean;
-  sudokuCustomTables?: string;
+  sudokuPaddingRate?: string;
+  sudokuRekey?: boolean;
 }
 
 export type DeployStatus =

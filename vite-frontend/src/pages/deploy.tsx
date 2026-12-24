@@ -74,7 +74,7 @@ const PROTOCOLS = [
   {
     key: "sudoku",
     label: "Sudoku",
-    hint: "上行约 4×，下行 packed 约 1.33×，仅 TCP",
+    hint: "v2，约 1.34×（填充 0.15），TCP + UDP 同端口",
   },
 ];
 
@@ -96,10 +96,8 @@ const LOW_ENTROPY = [
   { key: "32", label: "32（约 2.01×）" },
 ];
 const SUDOKU_TABLES = [
-  { key: "prefer_entropy", label: "prefer_entropy（推荐）" },
+  { key: "prefer_entropy", label: "prefer_entropy（低熵，默认）" },
   { key: "prefer_ascii", label: "prefer_ascii" },
-  { key: "up_ascii_down_entropy", label: "up_ascii_down_entropy" },
-  { key: "up_entropy_down_ascii", label: "up_entropy_down_ascii" },
 ];
 
 const OP_LABEL: Record<string, string> = {
@@ -149,11 +147,6 @@ const randomSSPassword = (cipher: string) => {
 
   return btoa(String.fromCharCode(...buf));
 };
-
-const randomUUID = () =>
-  typeof crypto.randomUUID === "function"
-    ? crypto.randomUUID()
-    : `${randomHex(4)}-${randomHex(2)}-4${randomHex(2).slice(1)}-a${randomHex(2).slice(1)}-${randomHex(6)}`;
 
 // 新建 / 复制后的提示：每条未能开始的部署对应一条 warning
 const batchMessage = (
@@ -408,14 +401,23 @@ export default function DeployPage() {
       setForm({
         ...form,
         params: {
-          ...res.data.params,
-          protocols: form.params.protocols,
-          ipVersion: form.params.ipVersion,
-          blockPrivate: form.params.blockPrivate,
-          mihomoVersion: form.params.mihomoVersion,
+          ...form.params,
+          ssPort: res.data.params.ssPort,
+          ssPassword: randomSSPassword(form.params.ssCipher || SS_CIPHERS[0]),
+          mieruPort: res.data.params.mieruPort,
+          mieruUser: res.data.params.mieruUser,
+          mieruPassword: res.data.params.mieruPassword,
+          sudokuPort: res.data.params.sudokuPort,
+          sudokuRekey: Boolean(form.id && form.params.protocols.includes("sudoku")),
         },
       });
-      toast.success("已重新生成端口和密钥");
+      toast.success(
+        form.params.protocols.includes("sudoku")
+          ? "已更新端口和凭据，Sudoku 密钥将在部署时生成"
+          : "已重新生成端口和密钥",
+      );
+    } else {
+      toast.error(res.msg || "重新生成失败");
     }
   };
 
@@ -423,6 +425,16 @@ export default function DeployPage() {
     if (!form) return;
     if (form.params.protocols.length === 0) {
       toast.error("至少选择一个协议");
+
+      return;
+    }
+    if (
+      form.params.protocols.includes("sudoku") &&
+      !/^(0(\.[0-9]{1,4})?|1(\.0{1,4})?)$/.test(
+        form.params.sudokuPaddingRate ?? "0.15",
+      )
+    ) {
+      toast.error("Sudoku 填充率需在 0 到 1 之间，最多四位小数");
 
       return;
     }
@@ -748,8 +760,7 @@ export default function DeployPage() {
             </h3>
             <p className="text-default-500 text-sm max-w-md mx-auto leading-relaxed">
               点击「新建部署」，选择 FLVX 节点和协议。节点需要是带 systemd 的
-              Debian / Ubuntu / RHEL 系服务器，节点端需升级到 myflvx 2.2.2
-              或更高版本。
+              Debian / Ubuntu / RHEL 系服务器。使用 Sudoku v2 前，请先在「节点」页面升级节点端。
             </p>
           </CardBody>
         </Card>
@@ -972,7 +983,7 @@ export default function DeployPage() {
                   <p className="text-small text-default-500">
                     {form.id
                       ? "修改参数后点「重新部署」，服务器上的配置才会更新。"
-                      : "选中的节点使用同一组端口和密钥，各自使用自己的地址；保存后由面板通过节点端执行部署。"}
+                      : "各节点共用端口和 SS、mieru 凭据。每台服务器使用自己的地址和 Sudoku 密钥。"}
                   </p>
                 </ModalHeader>
                 <ModalBody>
@@ -1071,7 +1082,7 @@ export default function DeployPage() {
                       <Input
                         description="留空安装最新正式版"
                         label="mihomo 版本"
-                        placeholder="例如 v1.19.33"
+                        placeholder="例如 v1.19.36"
                         value={p.mihomoVersion || ""}
                         variant="bordered"
                         onChange={(e) =>
@@ -1228,7 +1239,7 @@ export default function DeployPage() {
                       <Card className="border border-divider shadow-none">
                         <CardHeader className="py-2">
                           <span className="font-medium text-sm">
-                            Sudoku（HTTP 伪装固定关闭）
+                            Sudoku v2
                           </span>
                         </CardHeader>
                         <CardBody className="pt-0 space-y-4">
@@ -1242,69 +1253,6 @@ export default function DeployPage() {
                                 setParam("sudokuPort", Number(e.target.value))
                               }
                             />
-                            <Select
-                              description={
-                                p.sudokuKeyMode === "pair"
-                                  ? "每台服务器生成自己的密钥对，部署完成后面板自动读取客户端密钥"
-                                  : "面板生成共享密钥，所有选中的节点使用同一个密钥"
-                              }
-                              label="密钥"
-                              selectedKeys={[p.sudokuKeyMode || "psk"]}
-                              onSelectionChange={(keys) => {
-                                const mode = String(
-                                  Array.from(keys)[0] ?? "psk",
-                                );
-
-                                setForm((prev) =>
-                                  prev
-                                    ? {
-                                        ...prev,
-                                        params: {
-                                          ...prev.params,
-                                          sudokuKeyMode: mode,
-                                          sudokuKey:
-                                            mode === "psk"
-                                              ? prev.params.sudokuKey ||
-                                                randomUUID()
-                                              : "",
-                                          sudokuServerKey: "",
-                                        },
-                                      }
-                                    : prev,
-                                );
-                              }}
-                            >
-                              <SelectItem key="psk">
-                                共享密钥（面板生成）
-                              </SelectItem>
-                              <SelectItem key="pair">
-                                ED25519 密钥对（服务器生成）
-                              </SelectItem>
-                            </Select>
-                            {p.sudokuKeyMode !== "pair" && (
-                              <Input
-                                description="16-255 位字母数字或 -"
-                                endContent={
-                                  <button
-                                    className="text-xs text-primary"
-                                    type="button"
-                                    onClick={() =>
-                                      setParam("sudokuKey", randomUUID())
-                                    }
-                                  >
-                                    随机
-                                  </button>
-                                }
-                                label="共享密钥"
-                                value={p.sudokuKey || ""}
-                                variant="bordered"
-                                onChange={(e) =>
-                                  setParam("sudokuKey", e.target.value.trim())
-                                }
-                              />
-                            )}
-                          </div>
-                          <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
                             <Select
                               label="编码表"
                               selectedKeys={[p.sudokuTable || "prefer_entropy"]}
@@ -1322,35 +1270,30 @@ export default function DeployPage() {
                               ))}
                             </Select>
                             <Input
-                              description="最小-最大（0-100）"
+                              description="0 到 1，最多四位小数。0 表示关闭，建议不超过 0.2"
+                              inputMode="decimal"
                               label="填充率"
-                              value={p.sudokuPadding || "1-15"}
+                              placeholder="0.15"
+                              value={p.sudokuPaddingRate ?? "0.15"}
                               variant="bordered"
                               onChange={(e) =>
-                                setParam("sudokuPadding", e.target.value.trim())
-                              }
-                            />
-                            <Input
-                              description="可选，如 xpxvvpvv,vxpvxvvp"
-                              label="自定义编码表"
-                              value={p.sudokuCustomTables || ""}
-                              variant="bordered"
-                              onChange={(e) =>
-                                setParam(
-                                  "sudokuCustomTables",
-                                  e.target.value.trim(),
-                                )
+                                setParam("sudokuPaddingRate", e.target.value.trim())
                               }
                             />
                           </div>
-                          <LabeledSwitch
-                            description="开启后下行约 4×；关闭为 packed 下行约 1.33×（默认）"
-                            isSelected={p.sudokuPureDownlink}
-                            label="纯 Sudoku 下行"
-                            onValueChange={(v) =>
-                              setParam("sudokuPureDownlink", v)
-                            }
-                          />
+                          <p className="text-xs leading-relaxed text-default-500">
+                            请先在「节点」页面升级节点端。Sudoku v2 需要 mihomo
+                            v1.19.36 或更高版本。每台服务器首次部署时自动生成
+                            X25519 密钥对，完成后面板自动回填。
+                          </p>
+                          {form.id && (
+                            <LabeledSwitch
+                              description="更换后旧链接将失效，请更新客户端订阅"
+                              isSelected={Boolean(p.sudokuRekey)}
+                              label="重新部署时重新生成 Sudoku 密钥"
+                              onValueChange={(v) => setParam("sudokuRekey", v)}
+                            />
+                          )}
                         </CardBody>
                       </Card>
                     )}
@@ -1412,7 +1355,7 @@ export default function DeployPage() {
                   复制到其他节点：{copyItem?.name}
                 </h2>
                 <p className="text-small text-default-500">
-                  使用相同的协议、端口和密钥在选中的节点上部署，各自使用节点自己的地址，代理节点以节点名命名。
+                  复制协议、端口和 SS、mieru 凭据。每台服务器使用自己的地址和 Sudoku 密钥，代理节点以节点名命名。
                 </p>
               </ModalHeader>
               <ModalBody>
@@ -1628,7 +1571,7 @@ export default function DeployPage() {
                 <h2 className="text-xl font-bold">脚本设置</h2>
                 <p className="text-small text-default-500">
                   节点端从这个地址下载 mihomo_script 并以 root 执行（只支持
-                  https 地址）。
+                  https 地址）。新版节点端会校验默认脚本的 SHA-256，自定义地址不校验，请只使用可信来源。
                 </p>
               </ModalHeader>
               <ModalBody>

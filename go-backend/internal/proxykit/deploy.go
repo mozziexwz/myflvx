@@ -13,7 +13,8 @@ import (
 )
 
 // DefaultMihomoScriptURL is the one-click script the deploy feature drives.
-const DefaultMihomoScriptURL = "https://raw.githubusercontent.com/mozziexwz/mihomo_script/main/mihomo.sh"
+const DefaultMihomoScriptURL = "https://github.com/mozziexwz/mihomo_script/releases/download/v2.0.1/mihomo.sh"
+const DefaultMihomoScriptSHA256 = "175c6978fbfb2c2c487ba57b964d10cff2f91525c4dc19480a33b94c6451e8aa"
 
 // Deploy protocol identifiers (same names as mihomo_script).
 const (
@@ -42,27 +43,24 @@ type DeployParams struct {
 	MieruPassword   string `json:"mieruPassword,omitempty"`
 	MieruLowEntropy string `json:"mieruLowEntropy,omitempty"`
 
-	SudokuPort         int    `json:"sudokuPort,omitempty"`
-	SudokuKeyMode      string `json:"sudokuKeyMode,omitempty"` // psk | pair
-	SudokuKey          string `json:"sudokuKey,omitempty"`     // client key (psk: shared key)
-	SudokuServerKey    string `json:"sudokuServerKey,omitempty"`
-	SudokuTable        string `json:"sudokuTable,omitempty"`
-	SudokuPadding      string `json:"sudokuPadding,omitempty"`
-	SudokuPureDownlink bool   `json:"sudokuPureDownlink"`
-	SudokuCustomTables string `json:"sudokuCustomTables,omitempty"`
+	SudokuPort        int    `json:"sudokuPort,omitempty"`
+	SudokuServerKey   string `json:"sudokuServerKey,omitempty"`
+	SudokuKey         string `json:"sudokuKey,omitempty"`
+	SudokuTable       string `json:"sudokuTable,omitempty"`
+	SudokuPaddingRate string `json:"sudokuPaddingRate,omitempty"`
+	SudokuRekey       bool   `json:"sudokuRekey,omitempty"`
 }
 
 var (
-	reDeployHost     = regexp.MustCompile(`^[A-Za-z0-9.:-]{1,253}$`)
-	reDeployNodeName = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,64}$`)
-	reDeployUser     = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,64}$`)
-	reDeployPass     = regexp.MustCompile(`^[A-Za-z0-9_.-]{8,64}$`)
-	reDeploySudoKey  = regexp.MustCompile(`^[A-Za-z0-9-]{16,255}$`)
-	reDeployPadding  = regexp.MustCompile(`^([0-9]{1,3})-([0-9]{1,3})$`)
-	reDeployVersion  = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+$`)
-	reCustomTable    = regexp.MustCompile(`^[xpv]{8}$`)
-	reBase64Key      = regexp.MustCompile(`^[A-Za-z0-9+/]+=*$`)
-	reShellSafeArg   = regexp.MustCompile(`^[A-Za-z0-9_.,:/=-]+$`)
+	reDeployHost        = regexp.MustCompile(`^[A-Za-z0-9.:-]{1,253}$`)
+	reDeployNodeName    = regexp.MustCompile(`^[A-Za-z0-9_.:-]{1,64}$`)
+	reDeployUser        = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,64}$`)
+	reDeployPass        = regexp.MustCompile(`^[A-Za-z0-9_.-]{8,64}$`)
+	reSudokuKey         = regexp.MustCompile(`^[A-Za-z0-9_-]{43}$`)
+	reSudokuPaddingRate = regexp.MustCompile(`^(0(\.[0-9]{1,4})?|1(\.0{1,4})?)$`)
+	reDeployVersion     = regexp.MustCompile(`^v[0-9]+\.[0-9]+\.[0-9]+$`)
+	reBase64Key         = regexp.MustCompile(`^[A-Za-z0-9+/]+=*$`)
+	reShellSafeArg      = regexp.MustCompile(`^[A-Za-z0-9_.,:/=-]+$`)
 )
 
 // mieruTrafficPatterns are the base64 protobuf traffic patterns used by
@@ -91,7 +89,6 @@ var ssCiphers = map[string]int{
 
 var sudokuTables = map[string]bool{
 	"prefer_ascii": true, "prefer_entropy": true,
-	"up_ascii_down_entropy": true, "up_entropy_down_ascii": true,
 }
 
 var ipVersions = map[string]bool{
@@ -193,18 +190,11 @@ func FillDeployDefaults(p *DeployParams) error {
 		if p.SudokuPort, err = pick(p.SudokuPort); err != nil {
 			return err
 		}
-		if p.SudokuKeyMode == "" {
-			p.SudokuKeyMode = "psk"
-		}
-		if p.SudokuKeyMode == "psk" && p.SudokuKey == "" {
-			p.SudokuKey = NewUUID()
-			p.SudokuServerKey = p.SudokuKey
-		}
 		if p.SudokuTable == "" {
 			p.SudokuTable = "prefer_entropy"
 		}
-		if p.SudokuPadding == "" {
-			p.SudokuPadding = "1-15"
+		if p.SudokuPaddingRate == "" {
+			p.SudokuPaddingRate = "0.15"
 		}
 	}
 	return nil
@@ -268,54 +258,46 @@ func ValidateDeployParams(p DeployParams) error {
 		if err := checkPort("Sudoku", p.SudokuPort); err != nil {
 			return err
 		}
-		switch p.SudokuKeyMode {
-		case "psk":
-			if !reDeploySudoKey.MatchString(p.SudokuKey) {
-				return fmt.Errorf("Sudoku 共享密钥需为 16-255 位字母数字或 -")
-			}
-		case "pair":
-		default:
-			return fmt.Errorf("Sudoku 密钥模式无效")
+		if outdatedSudokuVersion(p.MihomoVersion) {
+			return fmt.Errorf("Sudoku v2 需要 mihomo v1.19.36 或更高版本，也可留空使用最新正式版")
 		}
 		if !sudokuTables[p.SudokuTable] {
 			return fmt.Errorf("Sudoku 编码表无效")
 		}
-		if _, _, err := ParsePadding(p.SudokuPadding); err != nil {
-			return err
-		}
-		if err := validCustomTables(p.SudokuCustomTables); err != nil {
-			return err
+		if !reSudokuPaddingRate.MatchString(p.SudokuPaddingRate) {
+			return fmt.Errorf("Sudoku 填充率需在 0 到 1 之间，最多四位小数")
 		}
 	}
 	return nil
 }
 
-// ParsePadding parses "min-max" (0-100).
-func ParsePadding(v string) (int, int, error) {
-	m := reDeployPadding.FindStringSubmatch(strings.TrimSpace(v))
-	if m == nil {
-		return 0, 0, fmt.Errorf("Sudoku 填充率格式应为 最小-最大，例如 1-15")
+func outdatedSudokuVersion(version string) bool {
+	var major, minor, patch int
+	if _, err := fmt.Sscanf(version, "v%d.%d.%d", &major, &minor, &patch); err != nil {
+		return false
 	}
-	minV, _ := strconv.Atoi(m[1])
-	maxV, _ := strconv.Atoi(m[2])
-	if minV > maxV || maxV > 100 {
-		return 0, 0, fmt.Errorf("Sudoku 填充率范围无效（0-100，最小值不大于最大值）")
-	}
-	return minV, maxV, nil
+	return major < 1 || major == 1 && (minor < 19 || minor == 19 && patch < 36)
 }
 
-func validCustomTables(v string) error {
-	v = strings.TrimSpace(v)
-	if v == "" {
-		return nil
+// NormalizeLegacyDeployParams upgrades stored v1 options without accepting them on new requests.
+func NormalizeLegacyDeployParams(p *DeployParams) {
+	// An explicit --version bypasses the script's automatic core upgrade.
+	if p.HasProtocol(DeployProtoSudoku) && p.SudokuPaddingRate == "" && outdatedSudokuVersion(p.MihomoVersion) {
+		p.MihomoVersion = "v1.19.36"
 	}
-	for _, t := range strings.Split(v, ",") {
-		t = strings.TrimSpace(t)
-		if !reCustomTable.MatchString(t) || strings.Count(t, "x") != 2 || strings.Count(t, "p") != 2 {
-			return fmt.Errorf("自定义编码表格式错误（每个 8 位，正好 2 个 x、2 个 p、4 个 v，如 xpxvvpvv）")
-		}
+	if !sudokuTables[p.SudokuTable] {
+		p.SudokuTable = "prefer_entropy"
 	}
-	return nil
+	if p.SudokuPaddingRate == "" {
+		p.SudokuPaddingRate = "0.15"
+	}
+	if !validSudokuKeys(p.SudokuServerKey, p.SudokuKey) {
+		p.SudokuServerKey, p.SudokuKey = "", ""
+	}
+}
+
+func validSudokuKeys(server, user string) bool {
+	return server != user && reSudokuKey.MatchString(server) && reSudokuKey.MatchString(user)
 }
 
 func validSSPassword(cipher, password string) error {
@@ -362,15 +344,6 @@ func RandomHex(n int) string {
 	return hex.EncodeToString(buf)
 }
 
-// NewUUID returns a random RFC 4122 version 4 UUID.
-func NewUUID() string {
-	var b [16]byte
-	_, _ = rand.Read(b[:])
-	b[6] = (b[6] & 0x0f) | 0x40
-	b[8] = (b[8] & 0x3f) | 0x80
-	return fmt.Sprintf("%x-%x-%x-%x-%x", b[0:4], b[4:6], b[6:8], b[8:10], b[10:16])
-}
-
 func randomPort(used map[int]bool) (int, error) {
 	var b [2]byte
 	for i := 0; i < 200; i++ {
@@ -415,18 +388,10 @@ func InstallArgs(p DeployParams) []string {
 			"--mieru-password", p.MieruPassword, "--mieru-low-entropy", p.MieruLowEntropy)
 	}
 	if p.HasProtocol(DeployProtoSudoku) {
-		args = append(args, "--sudoku-port", strconv.Itoa(p.SudokuPort))
-		if p.SudokuKeyMode == "psk" && p.SudokuKey != "" {
-			args = append(args, "--sudoku-key", p.SudokuKey)
-		}
-		args = append(args, "--sudoku-table", p.SudokuTable, "--sudoku-padding", p.SudokuPadding)
-		if p.SudokuPureDownlink {
-			args = append(args, "--sudoku-pure-downlink", "1")
-		} else {
-			args = append(args, "--sudoku-pure-downlink", "0")
-		}
-		if strings.TrimSpace(p.SudokuCustomTables) != "" {
-			args = append(args, "--sudoku-custom-tables", strings.TrimSpace(p.SudokuCustomTables))
+		args = append(args, "--sudoku-port", strconv.Itoa(p.SudokuPort), "--sudoku-table", p.SudokuTable,
+			"--sudoku-padding-rate", p.SudokuPaddingRate)
+		if p.SudokuRekey {
+			args = append(args, "--sudoku-key", "new")
 		}
 	}
 	return args
@@ -501,15 +466,11 @@ func ApplyShareLinks(p *DeployParams, links []string) []string {
 		}
 		switch Type(proxy) {
 		case "sudoku":
-			if key := GetString(proxy, "key"); key != "" {
-				p.SudokuKey = key
-				if p.SudokuKeyMode == "psk" {
-					p.SudokuServerKey = key
-				}
-			}
-			if port := Port(proxy); port > 0 {
-				p.SudokuPort = port
-			}
+			p.SudokuServerKey = GetString(proxy, "server-key")
+			p.SudokuKey = GetString(proxy, "key")
+			p.SudokuPort = Port(proxy)
+			p.SudokuTable = GetString(proxy, "table-type")
+			p.SudokuPaddingRate = GetString(proxy, "padding-rate")
 			found = append(found, DeployProtoSudoku)
 		case "ss":
 			if port := Port(proxy); port > 0 {
@@ -573,29 +534,19 @@ func ClientProxies(p DeployParams, namePrefix string) map[string]Proxy {
 			"traffic-pattern": MieruTrafficPattern(p.MieruLowEntropy),
 		}
 	}
-	if p.HasProtocol(DeployProtoSudoku) && p.SudokuKey != "" {
-		minV, maxV, _ := ParsePadding(p.SudokuPadding)
-		proxy := Proxy{
-			"name":                 namePrefix + "-Sudoku",
-			"type":                 "sudoku",
-			"server":               host,
-			"port":                 p.SudokuPort,
-			"key":                  p.SudokuKey,
-			"aead-method":          "chacha20-poly1305",
-			"padding-min":          minV,
-			"padding-max":          maxV,
-			"table-type":           p.SudokuTable,
-			"enable-pure-downlink": p.SudokuPureDownlink,
-			"httpmask":             map[string]any{"disable": true},
+	if p.HasProtocol(DeployProtoSudoku) && validSudokuKeys(p.SudokuServerKey, p.SudokuKey) && reSudokuPaddingRate.MatchString(p.SudokuPaddingRate) {
+		rate, _ := strconv.ParseFloat(p.SudokuPaddingRate, 64)
+		out[DeployProtoSudoku] = Proxy{
+			"name":         namePrefix + "-Sudoku",
+			"type":         "sudoku",
+			"server":       host,
+			"port":         p.SudokuPort,
+			"server-key":   p.SudokuServerKey,
+			"key":          p.SudokuKey,
+			"table-type":   p.SudokuTable,
+			"padding-rate": rate,
+			"udp-mode":     "on",
 		}
-		if tables := stringList(p.SudokuCustomTables); len(tables) > 0 {
-			list := make([]any, 0, len(tables))
-			for _, t := range tables {
-				list = append(list, t)
-			}
-			proxy["custom-tables"] = list
-		}
-		out[DeployProtoSudoku] = proxy
 	}
 	return out
 }

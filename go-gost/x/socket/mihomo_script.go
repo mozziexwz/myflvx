@@ -15,6 +15,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -60,8 +61,7 @@ var mihomoOps = map[string]map[string]bool{
 		"--ip-version": true, "--block-private": true,
 		"--ss-port": true, "--ss-cipher": true, "--ss-password": true,
 		"--mieru-port": true, "--mieru-user": true, "--mieru-password": true, "--mieru-low-entropy": true,
-		"--sudoku-port": true, "--sudoku-key": true, "--sudoku-table": true, "--sudoku-padding": true,
-		"--sudoku-pure-downlink": true, "--sudoku-custom-tables": true,
+		"--sudoku-port": true, "--sudoku-key": true, "--sudoku-table": true, "--sudoku-padding-rate": true,
 	},
 	"info":      {},
 	"status":    {},
@@ -75,12 +75,13 @@ var mihomoFlagOnly = map[string]bool{"-y": true, "--yes": true, "--reset": true,
 var reMihomoArgValue = regexp.MustCompile(`^[A-Za-z0-9_.,:/=+@%-]{1,512}$`)
 
 type mihomoScriptRequest struct {
-	Action    string   `json:"action"`
-	Op        string   `json:"op"`
-	ScriptURL string   `json:"scriptUrl"`
-	Args      []string `json:"args"`
-	TaskID    string   `json:"taskId"`
-	Offset    int      `json:"offset"`
+	Action       string   `json:"action"`
+	Op           string   `json:"op"`
+	ScriptURL    string   `json:"scriptUrl"`
+	ScriptSHA256 string   `json:"scriptSha256,omitempty"`
+	Args         []string `json:"args"`
+	TaskID       string   `json:"taskId"`
+	Offset       int      `json:"offset"`
 }
 
 type mihomoScriptResult struct {
@@ -201,7 +202,7 @@ func (m *mihomoTaskManager) prune(now time.Time) {
 	}
 }
 
-func (m *mihomoTaskManager) start(op, scriptURL string, args []string) (*mihomoTask, error) {
+func (m *mihomoTaskManager) start(req mihomoScriptRequest) (*mihomoTask, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	now := time.Now()
@@ -218,9 +219,9 @@ func (m *mihomoTaskManager) start(op, scriptURL string, args []string) (*mihomoT
 	if _, err := rand.Read(idBytes); err != nil {
 		return nil, err
 	}
-	task := &mihomoTask{id: hex.EncodeToString(idBytes), op: op, state: mihomoStateRunning, startedAt: now}
+	task := &mihomoTask{id: hex.EncodeToString(idBytes), op: req.Op, state: mihomoStateRunning, startedAt: now}
 	m.tasks[task.id] = task
-	go runMihomoTask(task, scriptURL, args)
+	go runMihomoTask(task, req)
 	return task, nil
 }
 
@@ -231,7 +232,13 @@ func (m *mihomoTaskManager) get(id string) *mihomoTask {
 	return m.tasks[id]
 }
 
-func validateMihomoRequest(op, scriptURL string, args []string) error {
+func validateMihomoRequest(req mihomoScriptRequest) error {
+	op, scriptURL, args := req.Op, req.ScriptURL, req.Args
+	if req.ScriptSHA256 != "" {
+		if digest, err := hex.DecodeString(req.ScriptSHA256); err != nil || len(digest) != sha256.Size {
+			return errors.New("脚本 SHA-256 必须为 64 位十六进制摘要")
+		}
+	}
 	allowed, ok := mihomoOps[op]
 	if !ok {
 		return fmt.Errorf("不支持的操作: %s", op)
@@ -251,6 +258,9 @@ func validateMihomoRequest(op, scriptURL string, args []string) error {
 			return fmt.Errorf("参数 %s 缺少值", name)
 		}
 		i++
+		if name == "--sudoku-key" && args[i] != "new" {
+			return errors.New("--sudoku-key 仅支持 new")
+		}
 		if !reMihomoArgValue.MatchString(args[i]) {
 			return fmt.Errorf("参数 %s 的值包含不支持的字符", name)
 		}
@@ -269,12 +279,12 @@ func (w *WebSocketReporter) handleMihomoScript(data interface{}) (interface{}, e
 	}
 	switch req.Action {
 	case "start":
-		op := strings.TrimSpace(req.Op)
-		scriptURL := strings.TrimSpace(req.ScriptURL)
-		if err := validateMihomoRequest(op, scriptURL, req.Args); err != nil {
+		req.Op = strings.TrimSpace(req.Op)
+		req.ScriptURL = strings.TrimSpace(req.ScriptURL)
+		if err := validateMihomoRequest(req); err != nil {
 			return nil, err
 		}
-		task, err := mihomoTasks.start(op, scriptURL, append([]string(nil), req.Args...))
+		task, err := mihomoTasks.start(req)
 		if err != nil {
 			return nil, err
 		}
@@ -290,7 +300,7 @@ func (w *WebSocketReporter) handleMihomoScript(data interface{}) (interface{}, e
 	}
 }
 
-func runMihomoTask(task *mihomoTask, scriptURL string, args []string) {
+func runMihomoTask(task *mihomoTask, req mihomoScriptRequest) {
 	defer func() {
 		if r := recover(); r != nil {
 			task.finish(mihomoStateFailed, -1, "", fmt.Sprintf("部署任务异常: %v", r))
@@ -299,12 +309,19 @@ func runMihomoTask(task *mihomoTask, scriptURL string, args []string) {
 	ctx, cancel := context.WithTimeout(context.Background(), mihomoTaskTimeout)
 	defer cancel()
 
-	fmt.Fprintf(&task.log, "[节点] 下载脚本 %s\n", scriptURL)
-	script, err := mihomoFetchScript(ctx, scriptURL)
+	fmt.Fprintf(&task.log, "[节点] 下载脚本 %s\n", req.ScriptURL)
+	script, err := mihomoFetchScript(ctx, req.ScriptURL)
 	if err != nil {
 		fmt.Fprintf(&task.log, "[节点] 下载脚本失败: %v\n", err)
 		task.finish(mihomoStateFailed, -1, "", "下载脚本失败: "+err.Error())
 		return
+	}
+	if req.ScriptSHA256 != "" {
+		digest := sha256.Sum256(script)
+		if !strings.EqualFold(hex.EncodeToString(digest[:]), req.ScriptSHA256) {
+			task.finish(mihomoStateFailed, -1, "", "脚本 SHA-256 校验失败，已拒绝执行")
+			return
+		}
 	}
 	tmp, err := os.CreateTemp("", "flvx-mihomo-*.sh")
 	if err != nil {
@@ -320,7 +337,7 @@ func runMihomoTask(task *mihomoTask, scriptURL string, args []string) {
 	_ = tmp.Close()
 
 	fmt.Fprintf(&task.log, "[节点] 执行 mihomo_script %s\n", task.op)
-	exitCode, runErr := mihomoRunScript(ctx, tmp.Name(), task.op, args, &task.log)
+	exitCode, runErr := mihomoRunScript(ctx, tmp.Name(), task.op, req.Args, &task.log)
 	if ctx.Err() == context.DeadlineExceeded {
 		fmt.Fprintf(&task.log, "\n[节点] 超过 %d 分钟未完成，已终止\n", int(mihomoTaskTimeout/time.Minute))
 		task.finish(mihomoStateFailed, exitCode, "", "执行超时")

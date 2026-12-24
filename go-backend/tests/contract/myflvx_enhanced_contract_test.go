@@ -861,6 +861,8 @@ func waitDeployStatus(t *testing.T, router http.Handler, token string, id int64,
 	deadline := time.Now().Add(20 * time.Second)
 	var view deployViewData
 	for time.Now().Before(deadline) {
+		// A fresh map is required to observe fields omitted after a successful rekey.
+		view = deployViewData{}
 		mustAPI(t, router, token, "/api/v1/deploy/get", map[string]interface{}{"id": id}, &view)
 		if view.Status == want {
 			return view
@@ -874,6 +876,12 @@ func waitDeployStatus(t *testing.T, router http.Handler, token string, id int64,
 	return view
 }
 
+const (
+	deployServerKey = "SERVERPUBKEY_1234567890_abcdefghijklmnopqrs"
+	deployUserKey   = "USERPRIVKEY__1234567890_abcdefghijklmnopqrs"
+	deployShare     = "sudoku://" + deployServerKey + ":" + deployUserKey + "@198.51.100.30:24001?low-entropy=true&padding-rate=0.15#example"
+)
+
 func TestMyflvxDeployRunsThroughNodeAgent(t *testing.T) {
 	secret := "myflvx-deploy-secret"
 	router, r := setupContractRouter(t, secret)
@@ -886,8 +894,7 @@ func TestMyflvxDeployRunsThroughNodeAgent(t *testing.T) {
 	server := httptest.NewServer(router)
 	defer server.Close()
 
-	sudokuPayload := `{"n":"x","h":"198.51.100.30","p":24001,"k":"0123456789abcdef0123456789abcdef","a":"entropy","e":"chacha20-poly1305","m":1080,"x":true,"hd":true}`
-	agent := &mockMihomoAgent{share: "sudoku://" + base64.RawURLEncoding.EncodeToString([]byte(sudokuPayload)) + "\n", finishLog: "安装完成\n"}
+	agent := &mockMihomoAgent{share: deployShare + "\n", finishLog: "安装完成\n"}
 	stop := startMockAgentWithData(t, server.URL, "deploy-node-a", agent.handle)
 	defer stop()
 	oldAgent := &mockMihomoAgent{fail: "未知命令类型: MihomoScript"}
@@ -903,7 +910,7 @@ func TestMyflvxDeployRunsThroughNodeAgent(t *testing.T) {
 		Params map[string]interface{} `json:"params"`
 	}
 	mustAPI(t, router, admin, "/api/v1/deploy/defaults", map[string]interface{}{}, &defaults)
-	if defaults.Params["ssPassword"] == "" || defaults.Params["sudokuKey"] == "" {
+	if defaults.Params["ssPassword"] == "" || defaults.Params["sudokuKey"] != nil || defaults.Params["sudokuPaddingRate"] != "0.15" {
 		t.Fatalf("unexpected defaults: %+v", defaults.Params)
 	}
 
@@ -922,11 +929,11 @@ func TestMyflvxDeployRunsThroughNodeAgent(t *testing.T) {
 		t.Fatalf("deployment should use the FLVX node name and address: %+v", deployA)
 	}
 	start := agent.lastStart()
-	if start == nil || start["op"] != "install" || !strings.HasPrefix(fmt.Sprint(start["scriptUrl"]), "https://") {
+	if start == nil || start["op"] != "install" || start["scriptUrl"] != proxykit.DefaultMihomoScriptURL || start["scriptSha256"] != proxykit.DefaultMihomoScriptSHA256 {
 		t.Fatalf("agent should receive the install: %+v", start)
 	}
 	args := fmt.Sprint(start["args"])
-	for _, want := range []string{"-y", "--protocols ss,mieru,sudoku", "--host 198.51.100.30"} {
+	for _, want := range []string{"-y", "--protocols ss,mieru,sudoku", "--host 198.51.100.30", "--sudoku-table prefer_entropy --sudoku-padding-rate 0.15"} {
 		if !strings.Contains(args, want) {
 			t.Fatalf("install args missing %q: %s", want, args)
 		}
@@ -948,7 +955,7 @@ func TestMyflvxDeployRunsThroughNodeAgent(t *testing.T) {
 		if n.Source != "deploy" || n.Server != "198.51.100.30" || n.ShareLink == "" {
 			t.Fatalf("unexpected deployed node: %+v", n)
 		}
-		if n.Protocol == "sudoku" && (n.Port != 24001 || n.Config["key"] != "0123456789abcdef0123456789abcdef") {
+		if n.Protocol == "sudoku" && (n.Port != 24001 || n.Config["key"] != deployUserKey || n.Config["server-key"] != deployServerKey || n.Config["udp-mode"] != "on") {
 			t.Fatalf("sudoku node should use the share link read back from the node: %+v", n)
 		}
 	}
@@ -961,7 +968,17 @@ func TestMyflvxDeployRunsThroughNodeAgent(t *testing.T) {
 		t.Fatalf("deployed nodes belong to the admin only: %+v", userList.Nodes)
 	}
 
-	// Copy the parameters to another FLVX node: same ports and secrets, its own address.
+	// Editing the deployment must preserve credentials that only the agent can supply.
+	params := deployA.Params
+	params["sudokuRekey"] = true
+	params["sudokuPaddingRate"] = "0.2"
+	var edited deployViewData
+	mustAPI(t, router, admin, "/api/v1/deploy/update", map[string]any{"id": deployA.ID, "params": params}, &edited)
+	if edited.Params["sudokuKey"] != deployUserKey || edited.Params["sudokuServerKey"] != deployServerKey || edited.Params["sudokuRekey"] != true {
+		t.Fatalf("edit dropped keys or rekey flag: %v", edited.Params)
+	}
+
+	// Only SS and mieru credentials can be copied to another server.
 	var copied struct {
 		Items    []deployViewData `json:"items"`
 		Warnings []string         `json:"warnings"`
@@ -970,11 +987,38 @@ func TestMyflvxDeployRunsThroughNodeAgent(t *testing.T) {
 	if len(copied.Items) != 1 || copied.Items[0].NodeID != nodeB || copied.Items[0].Host != "198.51.100.31" || copied.Items[0].Name != "香港B" {
 		t.Fatalf("copy should create one deployment for the other node: %+v", copied)
 	}
+	for _, field := range []string{"sudokuKey", "sudokuServerKey", "sudokuRekey"} {
+		if _, ok := copied.Items[0].Params[field]; ok {
+			t.Fatalf("copied %s to a different node", field)
+		}
+	}
 	if copied.Items[0].Params["ssPassword"] != done.Params["ssPassword"] || copied.Items[0].Params["ssPort"] != done.Params["ssPort"] {
 		t.Fatalf("copy should keep the parameters: %+v vs %+v", copied.Items[0].Params, done.Params)
 	}
 	if len(copied.Warnings) != 1 || !strings.Contains(copied.Warnings[0], "升级") {
 		t.Fatalf("an old agent should be reported with an upgrade hint: %+v", copied.Warnings)
+	}
+
+	oldAgent.mu.Lock()
+	oldAgent.fail = "不支持的参数: --sudoku-padding-rate"
+	oldAgent.mu.Unlock()
+	if result := callAPI(t, router, admin, "/api/v1/deploy/run", map[string]any{"id": copied.Items[0].ID}); result.Code == 0 || !strings.Contains(result.Msg, "「节点」页面升级") {
+		t.Fatalf("missing v2 upgrade hint: %v", result)
+	}
+
+	const custom = "https://example.com/mihomo.sh"
+	mustAPI(t, router, admin, "/api/v1/deploy/settings", map[string]any{"scriptUrl": custom}, nil)
+	agent.mu.Lock()
+	agent.share = strings.ReplaceAll(strings.ReplaceAll(deployShare, deployUserKey, strings.Repeat("A", 43)), "0.15", "0.2")
+	agent.mu.Unlock()
+	mustAPI(t, router, admin, "/api/v1/deploy/run", map[string]any{"id": deployA.ID}, nil)
+	start = agent.lastStart()
+	if _, ok := start["scriptSha256"]; ok || start["scriptUrl"] != custom || !strings.Contains(fmt.Sprint(start["args"]), "--sudoku-key new") {
+		t.Fatalf("unexpected custom script or rekey request: %v", start)
+	}
+	rotated := waitDeployStatus(t, router, admin, deployA.ID, "success")
+	if rotated.Params["sudokuKey"] != strings.Repeat("A", 43) || rotated.Params["sudokuRekey"] != nil || rotated.Params["sudokuPaddingRate"] != "0.2" {
+		t.Fatalf("rotation did not complete: %v", rotated.Params)
 	}
 
 	// Uninstall disables the generated nodes.
@@ -994,7 +1038,7 @@ func TestMyflvxDeployRunsThroughNodeAgent(t *testing.T) {
 		Command string `json:"command"`
 	}
 	mustAPI(t, router, admin, "/api/v1/deploy/command", map[string]interface{}{"id": deployA.ID}, &command)
-	if !strings.Contains(command.Command, "install -y --protocols ss,mieru,sudoku") {
+	if !strings.Contains(command.Command, "install -y --protocols ss,mieru,sudoku") || strings.Contains(command.Command, "--sudoku-key") {
 		t.Fatalf("manual command missing install options: %s", command.Command)
 	}
 
@@ -1002,6 +1046,92 @@ func TestMyflvxDeployRunsThroughNodeAgent(t *testing.T) {
 	mustAPI(t, router, admin, "/api/v1/proxy-node/list", map[string]interface{}{}, &list)
 	if len(list.Nodes) != 0 {
 		t.Fatalf("deployment nodes should be deleted: %+v", list.Nodes)
+	}
+}
+
+func insertDirectRelayTunnel(t *testing.T, r *repo.Repository) int64 {
+	t.Helper()
+	now := time.Now().UnixMilli()
+
+	if err := r.DB().Exec(`INSERT INTO tunnel(name, traffic_ratio, type, protocol, flow, created_time, updated_time, status, in_ip, inx)
+		VALUES('香港入口', 1.0, 1, 'tls', 99999, ?, ?, 1, NULL, 0)`, now, now).Error; err != nil {
+		t.Fatalf("insert tunnel: %v", err)
+	}
+	tunnelID := mustLastInsertID(t, r, "tunnel")
+	nodeID := insertMyflvxNode(t, r, "relay-entry", "relay-node-secret", "198.51.100.20")
+	if err := r.DB().Exec(`INSERT INTO chain_tunnel(tunnel_id, chain_type, node_id, port, strategy, inx, protocol) VALUES(?, 1, ?, 32001, 'round', 1, 'tls')`, tunnelID, nodeID).Error; err != nil {
+		t.Fatalf("insert chain_tunnel: %v", err)
+	}
+
+	return tunnelID
+}
+
+func TestMyflvxDeployLegacySudokuReinstall(t *testing.T) {
+	const secret = "legacy-deploy"
+	router, r := setupContractRouter(t, secret)
+	admin := tokenFor(t, 1, "admin_user", 0, secret)
+	node := insertMyflvxNode(t, r, "legacy", "deploy-secret", "198.51.100.30")
+	tunnel := insertDirectRelayTunnel(t, r)
+	server := httptest.NewServer(router)
+	defer server.Close()
+	defer startMockNodeSession(t, server.URL, "relay-node-secret")()
+	agent := &mockMihomoAgent{share: deployShare}
+	defer startMockAgentWithData(t, server.URL, "deploy-secret", agent.handle)()
+	time.Sleep(200 * time.Millisecond)
+
+	d := &model.ProxyDeploy{UserID: 1, NodeID: node, Name: "legacy", Host: "198.51.100.30", Protocols: "sudoku", Status: "success",
+		Params: `{"protocols":["sudoku"],"host":"198.51.100.30","ipVersion":"ipv4","mihomoVersion":"v1.19.33","sudokuPort":24000,"sudokuKeyMode":"psk","sudokuKey":"8f0c7c55-8d4f-4c5f-9f53-1a2b3c4d5e6f","sudokuServerKey":"8f0c7c55-8d4f-4c5f-9f53-1a2b3c4d5e6f","sudokuTable":"up_ascii_down_entropy","sudokuPadding":"1-15","sudokuPureDownlink":true,"sudokuCustomTables":"xpxvvpvv"}`}
+	if err := r.CreateProxyDeploy(d); err != nil {
+		t.Fatal(err)
+	}
+	parent := &model.ProxyNode{UserID: 1, Name: "legacy-Sudoku", Protocol: "sudoku", Server: d.Host, Port: 24000, Enabled: 1, Source: "deploy", SourceRef: fmt.Sprintf("deploy:%d", d.ID),
+		Config: `{"name":"legacy-Sudoku","type":"sudoku","server":"198.51.100.30","port":24000,"key":"legacy","padding-min":1}`}
+	if err := r.CreateProxyNodes([]*model.ProxyNode{parent}); err != nil {
+		t.Fatal(err)
+	}
+	var relay struct {
+		ForwardID int64 `json:"forwardId"`
+		Nodes     []struct{ ID int64 }
+	}
+	mustAPI(t, router, admin, "/api/v1/proxy-node/relay/create", map[string]any{"nodeId": parent.ID, "tunnelId": tunnel, "inPort": 32005}, &relay)
+	if len(relay.Nodes) != 1 {
+		t.Fatalf("relay: %v", relay)
+	}
+	req := map[string]any{"id": d.ID}
+	var old deployViewData
+	mustAPI(t, router, admin, "/api/v1/deploy/get", req, &old)
+	if old.Params["sudokuKey"] != nil || old.Params["sudokuServerKey"] != nil || old.Params["sudokuTable"] != "prefer_entropy" || old.Params["sudokuPaddingRate"] != "0.15" {
+		t.Fatalf("v1 parameters not normalized: %v", old.Params)
+	}
+	if err := r.UpsertConfig("github_proxy_url", "https://mirror.example/", time.Now().UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	mustAPI(t, router, admin, "/api/v1/deploy/settings", map[string]any{"useProxy": true}, nil)
+	mustAPI(t, router, admin, "/api/v1/deploy/run", req, nil)
+	start := agent.lastStart()
+	if start["scriptUrl"] != "https://mirror.example/"+proxykit.DefaultMihomoScriptURL || start["scriptSha256"] != proxykit.DefaultMihomoScriptSHA256 {
+		t.Fatalf("proxy lost script integrity: %v", start)
+	}
+	if args := fmt.Sprint(start["args"]); !strings.HasSuffix(args, "--version v1.19.36 --sudoku-port 24000 --sudoku-table prefer_entropy --sudoku-padding-rate 0.15]") {
+		t.Fatalf("legacy install parameters: %s", args)
+	}
+	done := waitDeployStatus(t, router, admin, d.ID, "success")
+	if done.Params["sudokuKey"] != deployUserKey || done.Params["sudokuServerKey"] != deployServerKey || done.ProxyNodes != 1 {
+		t.Fatalf("credentials not persisted: %v", done)
+	}
+	if got := mustQueryString(t, r, "SELECT remote_addr FROM forward WHERE id = ?", relay.ForwardID); got != "198.51.100.30:24001" {
+		t.Fatalf("forward target %s", got)
+	}
+	// Read directly before listing nodes so a lazy relay refresh cannot mask a missed update.
+	for id, port := range map[int64]int{parent.ID: 24001, relay.Nodes[0].ID: 32005} {
+		n, err := r.GetProxyNode(id)
+		if err != nil || n == nil || n.Port != port {
+			t.Fatalf("endpoint %d: %v %v", id, n, err)
+		}
+		var cfg proxykit.Proxy
+		if err := json.Unmarshal([]byte(n.Config), &cfg); err != nil || cfg["server-key"] != deployServerKey || cfg["key"] != deployUserKey || cfg["padding-min"] != nil || cfg["padding-rate"] != 0.15 {
+			t.Fatalf("node %d not synchronized: %v %v", id, cfg, err)
+		}
 	}
 }
 
@@ -1034,18 +1164,7 @@ func checkMyflvxRelayLifecycle(t *testing.T, mode string) {
 			t.Fatalf("unexpected mode %s", got)
 		}
 	} else {
-		now := time.Now().UnixMilli()
-
-		if err := r.DB().Exec(`INSERT INTO tunnel(name, traffic_ratio, type, protocol, flow, created_time, updated_time, status, in_ip, inx)
-		VALUES('香港入口', 1.0, 1, 'tls', 99999, ?, ?, 1, NULL, 0)`, now, now).Error; err != nil {
-			t.Fatalf("insert tunnel: %v", err)
-		}
-		tunnelID = mustLastInsertID(t, r, "tunnel")
-		nodeID := insertMyflvxNode(t, r, "relay-entry", "relay-node-secret", "198.51.100.20")
-		if err := r.DB().Exec(`INSERT INTO chain_tunnel(tunnel_id, chain_type, node_id, port, strategy, inx, protocol) VALUES(?, 1, ?, 32001, 'round', 1, 'tls')`, tunnelID, nodeID).Error; err != nil {
-			t.Fatalf("insert chain_tunnel: %v", err)
-		}
-
+		tunnelID = insertDirectRelayTunnel(t, r)
 		server := httptest.NewServer(router)
 		defer server.Close()
 		stop := startMockNodeSession(t, server.URL, "relay-node-secret")

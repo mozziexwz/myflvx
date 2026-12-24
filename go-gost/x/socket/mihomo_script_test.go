@@ -2,6 +2,7 @@ package socket
 
 import (
 	"context"
+	"crypto/sha256"
 	"fmt"
 	"io"
 	"os"
@@ -12,21 +13,21 @@ import (
 )
 
 func TestValidateMihomoRequest(t *testing.T) {
-	const url = "https://raw.githubusercontent.com/mozziexwz/mihomo_script/main/mihomo.sh"
+	const url = "https://github.com/mozziexwz/mihomo_script/releases/download/v2.0.1/mihomo.sh"
 	valid := []string{
 		"-y", "--protocols", "ss,mieru,sudoku", "--host", "203.0.113.5", "--ip-version", "ipv4-prefer",
 		"--block-private", "1", "--ss-port", "23456", "--ss-cipher", "2022-blake3-aes-128-gcm",
 		"--ss-password", "AbC+/dEf==", "--mieru-user", "u1a2b3c", "--mieru-password", "0123456789abcdef",
-		"--sudoku-key", "8d3c1f9e-1111-4222-8333-444455556666", "--sudoku-padding", "1-15",
-		"--sudoku-custom-tables", "xpxvvpvv,vxpvxvvp",
+		"--sudoku-port", "9090", "--sudoku-key", "new", "--sudoku-padding-rate", "0.15",
+		"--sudoku-table", "prefer_entropy",
 	}
-	if err := validateMihomoRequest("install", url, valid); err != nil {
+	if err := validateMihomoRequest(mihomoScriptRequest{Op: "install", ScriptURL: url, Args: valid}); err != nil {
 		t.Fatalf("valid install rejected: %v", err)
 	}
-	if err := validateMihomoRequest("uninstall", url, []string{"-y"}); err != nil {
+	if err := validateMihomoRequest(mihomoScriptRequest{Op: "uninstall", ScriptURL: url, Args: []string{"-y"}}); err != nil {
 		t.Fatalf("valid uninstall rejected: %v", err)
 	}
-	if err := validateMihomoRequest("info", url, nil); err != nil {
+	if err := validateMihomoRequest(mihomoScriptRequest{Op: "info", ScriptURL: url, Args: nil}); err != nil {
 		t.Fatalf("valid info rejected: %v", err)
 	}
 
@@ -36,6 +37,10 @@ func TestValidateMihomoRequest(t *testing.T) {
 		url  string
 		args []string
 	}{
+		{"legacy key", "install", url, []string{"--sudoku-key", "psk"}},
+		{"legacy padding", "install", url, []string{"--sudoku-padding", "1-15"}},
+		{"legacy downlink", "install", url, []string{"--sudoku-pure-downlink", "1"}},
+		{"legacy tables", "install", url, []string{"--sudoku-custom-tables", "xpxvvpvv"}},
 		{"unknown op", "log", url, nil},
 		{"plain http", "info", "http://example.com/mihomo.sh", nil},
 		{"unknown option", "install", url, []string{"--evil", "1"}},
@@ -47,9 +52,42 @@ func TestValidateMihomoRequest(t *testing.T) {
 		{"positional argument", "install", url, []string{"ss"}},
 	}
 	for _, tc := range cases {
-		if err := validateMihomoRequest(tc.op, tc.url, tc.args); err == nil {
+		if err := validateMihomoRequest(mihomoScriptRequest{Op: tc.op, ScriptURL: tc.url, Args: tc.args}); err == nil {
 			t.Errorf("%s: expected an error", tc.name)
 		}
+	}
+}
+
+func TestMihomoScriptDigestMismatch(t *testing.T) {
+	resetMihomoTasks(t)
+	dir := t.TempDir()
+	for _, name := range []string{"TMPDIR", "TEMP", "TMP"} {
+		t.Setenv(name, dir)
+	}
+	mihomoFetchScript = func(context.Context, string) ([]byte, error) { return []byte("modified"), nil }
+	mihomoRunScript = func(context.Context, string, string, []string, io.Writer) (int, error) {
+		t.Error("executed an unverified script")
+		return 0, nil
+	}
+	w := &WebSocketReporter{}
+	req := map[string]any{"action": "start", "op": "install", "scriptUrl": "https://example.com/mihomo.sh"}
+	for _, invalid := range []string{"abc", strings.Repeat("z", 64)} {
+		req["scriptSha256"] = invalid
+		if _, err := w.handleMihomoScript(req); err == nil {
+			t.Fatal("accepted malformed SHA-256")
+		}
+	}
+	req["scriptSha256"] = strings.Repeat("0", 64)
+	out, err := w.handleMihomoScript(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	result, log := pollUntilDone(t, w, out.(mihomoScriptResult).TaskID)
+	if result.State != mihomoStateFailed || !strings.Contains(result.Error, "SHA-256") || strings.Contains(log, "执行 mihomo_script") {
+		t.Fatalf("unexpected verification failure: %+v %s", result, log)
+	}
+	if files, err := os.ReadDir(dir); err != nil || len(files) != 0 {
+		t.Fatalf("temporary files: %v %v", files, err)
 	}
 }
 
@@ -135,7 +173,8 @@ func TestMihomoTaskInstallReturnsShareLinks(t *testing.T) {
 	w := &WebSocketReporter{}
 	out, err := w.handleMihomoScript(map[string]interface{}{
 		"action": "start", "op": "install", "scriptUrl": "https://example.com/mihomo.sh",
-		"args": []string{"-y", "--protocols", "ss,sudoku"},
+		"scriptSha256": fmt.Sprintf("%X", sha256.Sum256([]byte("#!/usr/bin/env bash\n# mihomo_script\n"))),
+		"args":         []string{"-y", "--protocols", "ss,sudoku"},
 	})
 	if err != nil {
 		t.Fatalf("start: %v", err)

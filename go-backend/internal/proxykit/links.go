@@ -3,7 +3,6 @@ package proxykit
 import (
 	"bytes"
 	"encoding/base64"
-	"encoding/json"
 	"fmt"
 	"net/url"
 	"strconv"
@@ -320,161 +319,85 @@ func mieruLink(p Proxy) (string, error) {
 	return fmt.Sprintf("mierus://%s:%s@%s:%d?%s", pctEncode(user), pctEncode(pass), hostInURL(server), port, strings.Join(params, "&")), nil
 }
 
-type sudokuShortLink struct {
-	N  string   `json:"n,omitempty"`
-	H  string   `json:"h"`
-	P  int      `json:"p"`
-	K  string   `json:"k"`
-	A  string   `json:"a,omitempty"`
-	E  string   `json:"e,omitempty"`
-	M  int      `json:"m,omitempty"`
-	X  bool     `json:"x,omitempty"`
-	TS []string `json:"ts,omitempty"`
-	HD bool     `json:"hd,omitempty"`
-}
-
-func sudokuTableToShort(table string) string {
-	switch table {
-	case "prefer_ascii":
-		return "ascii"
-	case "", "prefer_entropy":
-		return "entropy"
-	default:
-		return table
-	}
-}
-
-func sudokuTableFromShort(short string) string {
-	switch short {
-	case "ascii":
-		return "prefer_ascii"
-	case "", "entropy":
-		return "prefer_entropy"
-	default:
-		return short
-	}
-}
-
-// sudokuLink renders the official Sudoku short link: sudoku:// + base64url(JSON).
 func sudokuLink(p Proxy) (string, error) {
-	server, port, key := Server(p), Port(p), GetString(p, "key")
-	if server == "" || port <= 0 || key == "" {
-		return "", fmt.Errorf("Sudoku 节点缺少地址、端口或密钥")
+	server, port := Server(p), Port(p)
+	pub, key := GetString(p, "server-key"), GetString(p, "key")
+	if !validSudokuKeys(pub, key) {
+		return "", fmt.Errorf("Sudoku v2 需要有效的服务端公钥 (server-key) 和用户私钥 (key)")
 	}
-	aead := GetString(p, "aead-method")
-	if aead == "" {
-		aead = "chacha20-poly1305"
+	if server == "" || port < 1 || port > 65535 {
+		return "", fmt.Errorf("Sudoku 节点地址或端口无效")
 	}
-	// mihomo defaults to a pure Sudoku downlink when the field is absent.
-	pureDownlink := true
-	if _, ok := p["enable-pure-downlink"]; ok {
-		pureDownlink = GetBool(p, "enable-pure-downlink")
+	var query []string
+	switch GetString(p, "table-type") {
+	case "prefer_entropy":
+		query = append(query, "low-entropy=true")
+	case "", "prefer_ascii":
+	default:
+		return "", fmt.Errorf("Sudoku 编码表无效")
 	}
-	link := sudokuShortLink{
-		N: Name(p),
-		H: strings.Trim(server, "[]"),
-		P: port,
-		K: key,
-		A: sudokuTableToShort(GetString(p, "table-type")),
-		E: aead,
-		M: 1080,
-		X: !pureDownlink,
+	if rate := GetString(p, "padding-rate"); rate != "" {
+		if !reSudokuPaddingRate.MatchString(rate) {
+			return "", fmt.Errorf("Sudoku 填充率无效")
+		}
+		if strings.Trim(rate, "0.") != "" {
+			query = append(query, "padding-rate="+rate)
+		}
 	}
-	link.TS = stringList(p["custom-tables"])
-	if hm, ok := p["httpmask"].(map[string]any); ok && GetBool(hm, "disable") {
-		link.HD = true
-	} else if v, ok := p["http-mask"].(bool); ok && !v {
-		link.HD = true
+	if udp := GetString(p, "udp-mode"); udp != "" && udp != "on" {
+		query = append(query, "udp="+pctEncode(udp))
 	}
-	raw, err := json.Marshal(link)
-	if err != nil {
-		return "", err
+	if n := GetInt(p, "conns"); n > 0 && n != 2 {
+		query = append(query, "conns="+strconv.Itoa(n))
 	}
-	return "sudoku://" + base64.RawURLEncoding.EncodeToString(raw), nil
+	link := fmt.Sprintf("sudoku://%s:%s@%s:%d", pub, key, hostInURL(server), port)
+	if len(query) > 0 {
+		link += "?" + strings.Join(query, "&")
+	}
+	return link + "#" + pctEncode(Name(p)), nil
 }
 
 func parseSudokuLink(link string) (Proxy, error) {
-	payload := strings.TrimSpace(link[len("sudoku://"):])
-	if i := strings.IndexAny(payload, "#?"); i >= 0 {
-		payload = payload[:i]
+	u, err := url.Parse(link)
+	if err != nil || u.User == nil || u.Hostname() == "" || u.Path != "" {
+		return nil, fmt.Errorf("Sudoku v2 链接格式错误，请检查密钥和地址")
 	}
-	var raw []byte
-	var err error
-	for _, enc := range []*base64.Encoding{base64.RawURLEncoding, base64.URLEncoding, base64.RawStdEncoding, base64.StdEncoding} {
-		if raw, err = enc.DecodeString(payload); err == nil {
-			break
-		}
+	pub := u.User.Username()
+	key, _ := u.User.Password()
+	if !validSudokuKeys(pub, key) {
+		return nil, fmt.Errorf("Sudoku v2 服务端公钥或用户私钥无效")
 	}
+	port, err := strconv.Atoi(u.Port())
+	if err != nil || port < 1 || port > 65535 {
+		return nil, fmt.Errorf("Sudoku 端口无效")
+	}
+	q, err := url.ParseQuery(u.RawQuery)
 	if err != nil {
-		return nil, fmt.Errorf("Sudoku 链接解码失败: %w", err)
-	}
-	var s sudokuShortLink
-	if err := json.Unmarshal(raw, &s); err != nil {
-		return nil, fmt.Errorf("Sudoku 链接格式错误: %w", err)
-	}
-	if s.H == "" || s.P <= 0 || s.K == "" {
-		return nil, fmt.Errorf("Sudoku 链接缺少地址、端口或密钥")
-	}
-	name := s.N
-	if name == "" {
-		name = "Sudoku " + HostPort(s.H, s.P)
-	}
-	if fragment := strings.SplitN(link, "#", 2); len(fragment) == 2 {
-		if decoded, err := url.PathUnescape(fragment[1]); err == nil && strings.TrimSpace(decoded) != "" {
-			name = strings.TrimSpace(decoded)
-		}
-	}
-	aead := s.E
-	if aead == "" {
-		aead = "none"
+		return nil, fmt.Errorf("Sudoku 链接参数无效")
 	}
 	p := Proxy{
-		"name":                 name,
-		"type":                 "sudoku",
-		"server":               s.H,
-		"port":                 s.P,
-		"key":                  s.K,
-		"aead-method":          aead,
-		"table-type":           sudokuTableFromShort(s.A),
-		"enable-pure-downlink": !s.X,
+		"name": u.Fragment, "type": "sudoku", "server": u.Hostname(), "port": port,
+		"server-key": pub, "key": key, "table-type": "prefer_ascii", "padding-rate": 0, "udp-mode": "on",
 	}
-	if len(s.TS) > 0 {
-		tables := make([]any, 0, len(s.TS))
-		for _, t := range s.TS {
-			tables = append(tables, t)
+	if q.Get("low-entropy") == "true" {
+		p["table-type"] = "prefer_entropy"
+	}
+	if q.Has("padding-rate") {
+		rate := q.Get("padding-rate")
+		if !reSudokuPaddingRate.MatchString(rate) {
+			return nil, fmt.Errorf("Sudoku 填充率无效")
 		}
-		p["custom-tables"] = tables
+		p["padding-rate"], _ = strconv.ParseFloat(rate, 64)
 	}
-	if s.HD {
-		p["httpmask"] = map[string]any{"disable": true}
+	if udp := q.Get("udp"); udp != "" {
+		p["udp-mode"] = udp
+	}
+	if q.Has("conns") {
+		n, err := strconv.Atoi(q.Get("conns"))
+		if err != nil || n < 1 {
+			return nil, fmt.Errorf("Sudoku 连接数无效")
+		}
+		p["conns"] = n
 	}
 	return p, nil
-}
-
-func stringList(v any) []string {
-	switch t := v.(type) {
-	case []string:
-		return t
-	case []any:
-		out := make([]string, 0, len(t))
-		for _, item := range t {
-			if s := strings.TrimSpace(fmt.Sprint(item)); s != "" {
-				out = append(out, s)
-			}
-		}
-		return out
-	case string:
-		if strings.TrimSpace(t) == "" {
-			return nil
-		}
-		parts := strings.Split(t, ",")
-		out := make([]string, 0, len(parts))
-		for _, part := range parts {
-			if s := strings.TrimSpace(part); s != "" {
-				out = append(out, s)
-			}
-		}
-		return out
-	}
-	return nil
 }

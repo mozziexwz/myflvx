@@ -86,9 +86,12 @@ jobs:
           go test -count=1 ./internal/http/handler/ -run 'NftablesRejectsExplicitForwardBind'
           go test -count=1 ./tests/contract/ -run 'TestMyflvx|Relay|RequiredChain|Ingress|ForwardOwnerNames|ForwardBind'
 
-      - name: Agent deploy command tests
+      - name: Full backend test suite
+        run: go test -count=1 ./...
+
+      - name: Agent deploy and transport tests
         working-directory: go-gost/x
-        run: go test -count=1 ./socket/ ./chain/ ./handler/http/
+        run: go test -count=1 ./socket/ ./chain/ ./handler/http/ ./registry/ ./connector/relay/ ./internal/net/udp/ ./listener/udp/
 
   backend-postgres-contract:
     name: Go Backend PostgreSQL Contract

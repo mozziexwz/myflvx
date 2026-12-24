@@ -11,7 +11,8 @@
 - **新增：隧道中转**：在节点上选择隧道，面板以当前用户身份自动创建转发（目标为节点地址），并按转发入口生成中转节点；普通用户只能选择自己有权限的隧道，转发计入自己的配额。转发端口或源节点变更后中转节点自动跟随；也可以关联自己已有的转发。
 - **新增：订阅管理 / 生成订阅**（所有用户可用，各自独立）：上传 Clash/mihomo 配置、从订阅地址导入，或用自己的节点生成订阅（内置极简 / 常用分流 / 全局模板，可视化代理组编辑与自定义规则）。订阅只属于创建者，不能分配或共享。
 - **新增：订阅下载**：在面板内（携带登录凭据）下载自己的 Clash/mihomo YAML、Base64 文件或复制分享链接，**不生成公网订阅链接**，配置不会暴露在公网。
-- **新增：部署节点**（仅管理员）：选择一台或多台 FLVX 节点，由面板通过节点端执行 [mihomo_script](https://github.com/mozziexwz/mihomo_script)，一键部署 **Shadowsocks 2022 / mieru / Sudoku**，不需要登录服务器。端口、密码、密钥由面板生成；可查看实时日志、刷新状态、卸载，部署参数可复制到其他节点；完成后自动生成代理节点。需要节点端为 myflvx 2.2.2 或更高版本（可在「节点」页面升级），服务器需为带 systemd 的 Debian / Ubuntu / RHEL 系。
+- **新增：部署节点**（仅管理员）：选择一台或多台带 systemd 的 Debian / Ubuntu / RHEL 系服务器，通过节点端运行 [mihomo_script v2.0.1](https://github.com/mozziexwz/mihomo_script/releases/tag/v2.0.1)，一键部署 **Shadowsocks 2022 / mieru / Sudoku v2**。支持实时日志、刷新状态、卸载和复制参数，部署后自动更新代理节点及中转节点。新版节点端会校验默认脚本的 SHA-256，自定义脚本地址不校验。
+  - **升级 Sudoku** 时，请先升级面板和「节点」页面中的节点端，再对原部署记录点「重新部署」。Sudoku v2 要求 mihomo v1.19.36 或更高版本，TCP 和 UDP 共用同一端口。旧版 Sudoku 部署若指定了更低的内核版本，重新部署时将改用 v1.19.36。各服务器独立生成 X25519 密钥对，面板自动回填。旧版分享链接不兼容，升级或更换密钥后请更新客户端订阅。
 
 ## Relay 认证升级注意事项
 
@@ -142,7 +143,7 @@ docker compose up -d
 
 - [FLVX](https://github.com/Sagit-chu/flvx)（GPLv3）：本项目的上游，面板、后端与节点端均来自 FLVX。
 - [妙妙屋 miaomiaowu](https://github.com/iluobei/miaomiaowu)（MIT）：节点管理、订阅管理、生成订阅、订阅链接的功能设计；分享链接解析使用其开源模块 [proxyparser](https://github.com/MMWOrg/mmwX-plugins)（MIT）。
-- [mihomo_script](https://github.com/mozziexwz/mihomo_script)：部署节点使用的一键脚本（Shadowsocks 2022 / mieru / Sudoku）。
+- [mihomo_script](https://github.com/mozziexwz/mihomo_script)：部署节点使用的一键脚本（Shadowsocks 2022 / mieru / Sudoku v2）。
 - [mihomo](https://github.com/MetaCubeX/mihomo)：节点服务端与客户端内核。
 
 本项目沿用 FLVX 的许可证（GPLv3，原 flux-panel 部分为 Apache 2.0），见 `LICENSE`、`LICENSE-APACHE` 与 `NOTICE`。

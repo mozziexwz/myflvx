@@ -9,6 +9,7 @@ import (
 	"log"
 	"net/http"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -86,8 +87,11 @@ func decodeDeployParams(raw string) (proxykit.DeployParams, error) {
 	if strings.TrimSpace(raw) == "" {
 		return p, fmt.Errorf("缺少部署参数")
 	}
-	err := json.Unmarshal([]byte(raw), &p)
-	return p, err
+	if err := json.Unmarshal([]byte(raw), &p); err != nil {
+		return p, err
+	}
+	proxykit.NormalizeLegacyDeployParams(&p)
+	return p, nil
 }
 
 func deployOpLabel(op string) string {
@@ -103,14 +107,17 @@ func deployOpLabel(op string) string {
 	}
 }
 
-// deployScriptURL returns the mihomo_script URL the node agent downloads.
-func (h *Handler) deployScriptURL() string {
+func (h *Handler) deployScriptSpec() (string, string) {
 	url := ""
 	if cfg, err := h.repo.GetConfigByName(deployScriptURLConfigKey); err == nil && cfg != nil {
 		url = strings.TrimSpace(cfg.Value)
 	}
 	if url == "" {
 		url = proxykit.DefaultMihomoScriptURL
+	}
+	digest := ""
+	if url == proxykit.DefaultMihomoScriptURL {
+		digest = proxykit.DefaultMihomoScriptSHA256
 	}
 	useProxy := false
 	if cfg, err := h.repo.GetConfigByName(deployScriptProxyConfigKey); err == nil && cfg != nil {
@@ -119,9 +126,14 @@ func (h *Handler) deployScriptURL() string {
 	if useProxy {
 		if _, proxyURL := h.getGithubProxyConfig(); proxyURL != "" &&
 			(strings.HasPrefix(url, "https://raw.githubusercontent.com/") || strings.HasPrefix(url, "https://github.com/")) {
-			return strings.TrimSuffix(proxyURL, "/") + "/" + url
+			return strings.TrimSuffix(proxyURL, "/") + "/" + url, digest
 		}
 	}
+	return url, digest
+}
+
+func (h *Handler) deployScriptURL() string {
+	url, _ := h.deployScriptSpec()
 	return url
 }
 
@@ -295,11 +307,8 @@ func (h *Handler) buildDeployRecords(userID int64, nodeIDs []int64, host string,
 		if len(nodes) == 1 && strings.TrimSpace(host) != "" {
 			params.Host = strings.Trim(strings.TrimSpace(host), "[]")
 		}
-		if params.HasProtocol(proxykit.DeployProtoSudoku) && params.SudokuKeyMode == "pair" {
-			// Every server generates its own key pair; the client key is read back after install.
-			params.SudokuKey = ""
-			params.SudokuServerKey = ""
-		}
+		// Each server generates its own Sudoku credentials.
+		params.SudokuKey, params.SudokuServerKey, params.SudokuRekey = "", "", false
 		name := node.Name
 		params.ScriptName = proxykit.ScriptSafeName(name)
 		if err := proxykit.ValidateDeployParams(params); err != nil {
@@ -404,7 +413,7 @@ func (h *Handler) deployCopy(w http.ResponseWriter, r *http.Request) {
 			targets = append(targets, id)
 		}
 	}
-	// Each copy is named after its FLVX node and keeps the ports and secrets.
+	// Each copy is named after its FLVX node and keeps the ports and SS/mieru credentials.
 	records, err := h.buildDeployRecords(userID, targets, "", params, source.Remark)
 	if err != nil {
 		response.WriteJSON(w, response.ErrDefault(err.Error()))
@@ -439,7 +448,14 @@ func (h *Handler) deployUpdate(w http.ResponseWriter, r *http.Request) {
 	}
 	// The name always follows the FLVX node.
 	d.Name = h.deployName(*d)
+	stored, err := decodeDeployParams(d.Params)
+	if err != nil {
+		response.WriteJSON(w, response.ErrDefault(err.Error()))
+		return
+	}
 	params := req.Params
+	// Only the server's share file can replace these keys.
+	params.SudokuKey, params.SudokuServerKey = stored.SudokuKey, stored.SudokuServerKey
 	params.Host = strings.Trim(strings.TrimSpace(req.Host), "[]")
 	if params.Host == "" {
 		params.Host = d.Host
@@ -598,6 +614,8 @@ func (h *Handler) deployCommand(w http.ResponseWriter, r *http.Request) {
 func friendlyDeployError(err error) error {
 	msg := strings.TrimSpace(err.Error())
 	switch {
+	case strings.Contains(msg, "不支持的参数: --sudoku-padding-rate"):
+		return errors.New("节点端版本过旧，不支持 Sudoku v2，请先在「节点」页面升级节点端，再重新部署")
 	case strings.Contains(msg, "未知命令类型"):
 		return errors.New("节点端版本过旧，不支持面板部署：请先在「节点」页面把节点端升级到 myflvx 2.2.2 或更高版本")
 	case strings.Contains(msg, "节点不在线"):
@@ -658,11 +676,15 @@ func (h *Handler) startDeployTask(d model.ProxyDeploy, op string, claims *auth.C
 	if _, loaded := h.deployTasks.LoadOrStore(d.ID, ""); loaded {
 		return errors.New("正在执行任务，请等待完成")
 	}
+	scriptURL, digest := h.deployScriptSpec()
 	payload := map[string]interface{}{
 		"action":    "start",
 		"op":        op,
-		"scriptUrl": h.deployScriptURL(),
+		"scriptUrl": scriptURL,
 		"args":      proxykit.ScriptOpArgs(op, params),
+	}
+	if digest != "" {
+		payload["scriptSha256"] = digest
 	}
 	res, err := h.sendNodeCommandWithTimeout(d.NodeID, deployCommandType, payload, deployStartTimeout, false, false)
 	if err != nil {
@@ -798,12 +820,23 @@ func (h *Handler) finishDeployTask(id int64, op string, task deployTaskResult, o
 		}
 		links := proxykit.ExtractShareLinks(task.Share)
 		found := proxykit.ApplyShareLinks(&params, links)
+		if op == proxykit.ScriptOpInstall && params.HasProtocol(proxykit.DeployProtoSudoku) {
+			if slices.Contains(found, proxykit.DeployProtoSudoku) {
+				params.SudokuRekey = false
+			} else {
+				// A successful reinstall may have rotated the keys even if share.txt is missing.
+				params.SudokuKey, params.SudokuServerKey = "", ""
+			}
+		}
 		fmt.Fprintf(out, "[面板] 读取到 %d 条分享链接（%s）\n", len(links), strings.Join(found, ", "))
 		raw, _ := json.Marshal(params)
 		d.Params = string(raw)
 		d.UpdatedTime = now
 		if err := h.repo.SaveProxyDeploy(d); err != nil {
 			log.Printf("deploy %d save params failed: %v", id, err)
+			fmt.Fprintln(out, "[面板] 保存部署参数失败，请刷新状态后重试")
+			status = deployStatusFailed
+			break
 		}
 		if claims == nil {
 			claims = h.deployOwnerClaims(d.UserID)

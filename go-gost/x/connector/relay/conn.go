@@ -54,19 +54,30 @@ func (c *tcpConn) Write(b []byte) (n int, err error) {
 
 type udpConn struct {
 	net.Conn
-	wbuf *bytes.Buffer
-	once sync.Once
-	mu   sync.Mutex
+	wbuf     *bytes.Buffer
+	mu       sync.Mutex
+	rmu      sync.Mutex
+	respRead bool
 }
 
 func (c *udpConn) Read(b []byte) (n int, err error) {
-	c.once.Do(func() {
-		if c.wbuf != nil {
-			err = readResponse(c.Conn)
+	c.rmu.Lock()
+	defer c.rmu.Unlock()
+
+	// With noDelay the connector has already consumed the response.
+	if !c.respRead && c.wbuf != nil {
+		c.mu.Lock()
+		if c.wbuf.Len() > 0 {
+			_, err = c.wbuf.WriteTo(c.Conn)
 		}
-	})
-	if err != nil {
-		return
+		c.mu.Unlock()
+		if err != nil {
+			return 0, err
+		}
+		if err = readResponse(c.Conn); err != nil {
+			return 0, err
+		}
+		c.respRead = true
 	}
 
 	var bb [2]byte

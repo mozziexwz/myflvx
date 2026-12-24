@@ -3,6 +3,7 @@ package udp
 import (
 	"errors"
 	"net"
+	"os"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -10,6 +11,7 @@ import (
 
 	"github.com/go-gost/core/common/bufpool"
 	"github.com/go-gost/core/logger"
+	"github.com/pion/transport/v5/deadline"
 )
 
 type ListenConfig struct {
@@ -149,6 +151,7 @@ type conn struct {
 	packet     *packetAddr
 	rc         chan []byte // data receive queue
 	idle       int32       // indicate the connection is idle
+	readTimer  *deadline.Deadline
 	closed     chan struct{}
 	closeMutex sync.Mutex
 	keepalive  bool
@@ -162,11 +165,27 @@ func newConn(c net.PacketConn, laddr, remoteAddr net.Addr, queueSize int, keepal
 		rc:         make(chan []byte, queueSize),
 		closed:     make(chan struct{}),
 		keepalive:  keepalive,
+		readTimer:  deadline.New(),
 	}
+}
+
+// The packet socket is shared by all peers. Only expire this peer's reads.
+func (c *conn) SetReadDeadline(t time.Time) error {
+	c.readTimer.Set(t)
+	return nil
+}
+
+func (c *conn) SetDeadline(t time.Time) error {
+	if err := c.SetReadDeadline(t); err != nil {
+		return err
+	}
+	return c.SetWriteDeadline(t)
 }
 
 func (c *conn) ReadFrom(b []byte) (n int, addr net.Addr, err error) {
 	select {
+	case <-c.readTimer.Done():
+		return 0, nil, os.ErrDeadlineExceeded
 	case bb := <-c.rc:
 		n = copy(b, bb)
 		c.SetIdle(false)

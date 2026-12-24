@@ -2,11 +2,16 @@ package proxykit
 
 import (
 	"encoding/base64"
-	"regexp"
 	"strings"
 	"testing"
 
 	"gopkg.in/yaml.v3"
+)
+
+const (
+	testSudokuServer = "SERVERPUBKEY_1234567890_abcdefghijklmnopqrs"
+	testSudokuUser   = "USERPRIVKEY__1234567890_abcdefghijklmnopqrs"
+	testSudokuPrefix = "sudoku://" + testSudokuServer + ":" + testSudokuUser + "@"
 )
 
 func TestParseMihomoScriptLinks(t *testing.T) {
@@ -35,20 +40,109 @@ func TestParseMihomoScriptLinks(t *testing.T) {
 		t.Fatalf("TCP+UDP mieru links should use TCP transport with UDP relay: %#v", p)
 	}
 
-	payload := `{"n":"node-sudoku","h":"1.2.3.4","p":20003,"k":"8f0c7c55-8d4f-4c5f-9f53-1a2b3c4d5e6f","a":"entropy","e":"chacha20-poly1305","m":1080,"x":true,"hd":true}`
-	sudoku := "sudoku://" + base64.RawURLEncoding.EncodeToString([]byte(payload))
+	sudoku := testSudokuPrefix + "[2001:db8::1]:20003?low-entropy=true&padding-rate=0.15#v6%20node"
 	p, err = ParseShareLink(sudoku)
 	if err != nil {
 		t.Fatalf("parse sudoku: %v", err)
 	}
-	if Type(p) != "sudoku" || Name(p) != "node-sudoku" || Port(p) != 20003 || GetString(p, "table-type") != "prefer_entropy" {
+	if Type(p) != "sudoku" || Name(p) != "v6 node" || Server(p) != "2001:db8::1" || Port(p) != 20003 || GetString(p, "table-type") != "prefer_entropy" {
 		t.Fatalf("unexpected sudoku proxy: %#v", p)
 	}
-	if GetBool(p, "enable-pure-downlink") {
-		t.Fatalf("x=true means packed downlink, got pure downlink: %#v", p)
+	if p["server-key"] != testSudokuServer || p["key"] != testSudokuUser || p["udp-mode"] != "on" || p["padding-rate"] != 0.15 {
+		t.Fatalf("invalid v2 fields: %#v", p)
 	}
-	if hm, ok := p["httpmask"].(map[string]any); !ok || !GetBool(hm, "disable") {
-		t.Fatalf("expected http mask disabled: %#v", p)
+	if got, err := ShareLink(p); err != nil || got != sudoku {
+		t.Fatalf("export: %s %v", got, err)
+	}
+}
+
+func TestSudokuLinksAndYAML(t *testing.T) {
+	base := testSudokuPrefix + "host:443"
+	for _, query := range []string{"", "?low-entropy=true", "?padding-rate=1", "?udp=off&conns=4"} {
+		link := base + query + "#%E9%A6%99%E6%B8%AF"
+		p, err := ParseShareLink(link)
+		if err != nil || Name(p) != "香港" {
+			t.Fatalf("parse %s: %v %v", query, p, err)
+		}
+		if got, err := ShareLink(p); err != nil || got != link {
+			t.Fatalf("round trip: %q %v", got, err)
+		}
+		if query == "" && (p["padding-rate"] != 0 || p["table-type"] != "prefer_ascii" || p["udp-mode"] != "on") {
+			t.Fatalf("link defaults: %v", p)
+		}
+	}
+	for _, invalid := range []string{
+		"sudoku://" + b64url(`{"h":"host","p":443,"k":"legacy"}`),
+		"sudoku://:key@host:443", testSudokuPrefix + ":443", testSudokuPrefix + "host:65536",
+		base + "?padding-rate=", base + "?padding-rate=1.01", base + "?padding-rate=0.00001",
+	} {
+		if _, err := ParseShareLink(invalid); err == nil {
+			t.Errorf("accepted %s", invalid)
+		}
+	}
+	if _, err := ShareLink(Proxy{"type": "sudoku", "key": testSudokuUser, "server": "host", "port": 443}); err == nil {
+		t.Fatal("missing server-key accepted")
+	}
+	params := DeployParams{Protocols: []string{"sudoku"}, Host: "host", SudokuPort: 443, SudokuTable: "prefer_entropy", IPVersion: "ipv4"}
+	for _, rate := range []string{"0", "0.0001", "0.15", "1.0000", "1"} {
+		params.SudokuPaddingRate = rate
+		if err := ValidateDeployParams(params); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, rate := range []string{"1-15", ".1", "0.00001", "-1", "1.0001", "NaN", ""} {
+		params.SudokuPaddingRate = rate
+		if ValidateDeployParams(params) == nil {
+			t.Errorf("accepted %q", rate)
+		}
+	}
+	params.SudokuPaddingRate = "0.15"
+	if len(ClientProxies(params, "example")) != 0 {
+		t.Fatal("generated node before reading keys")
+	}
+	params.SudokuServerKey, params.SudokuKey = testSudokuServer, testSudokuUser
+	rendered, err := Render(GeneratorConfig{Template: "standard"}, []Proxy{ClientProxies(params, "example")["sudoku"]})
+	if err != nil {
+		t.Fatal(err)
+	}
+	nodes, err := ParseClashProxies([]byte(rendered.Content))
+	if err != nil || len(nodes) != 1 || nodes[0]["udp-mode"] != "on" || nodes[0]["padding-rate"] != 0.15 || nodes[0]["server-key"] != testSudokuServer {
+		t.Fatalf("bad rendered Sudoku node: %v %v", nodes, err)
+	}
+}
+
+func TestSudokuVersionPins(t *testing.T) {
+	for _, pin := range []string{"", "latest", "v1.19.33", "v1.19.36", "v1.20.0", "v2.0.0"} {
+		p := DeployParams{Protocols: []string{"sudoku"}, Host: "host", MihomoVersion: pin}
+		if err := FillDeployDefaults(&p); err != nil {
+			t.Fatal(err)
+		}
+		if err := ValidateDeployParams(p); (err != nil) != (pin == "v1.19.33") {
+			t.Errorf("validation for %q: %v", pin, err)
+		}
+		if pin == "v1.19.33" {
+			p.Protocols = []string{"ss", "mieru"}
+		}
+		p.SudokuPaddingRate = ""
+		NormalizeLegacyDeployParams(&p)
+		if p.MihomoVersion != pin {
+			t.Errorf("changed compatible or unrelated pin %q", pin)
+		}
+	}
+}
+
+func TestNaiveLinkRoundTrip(t *testing.T) {
+	p, err := ParseShareLink("naive://u:p@n.example.com:443/#example")
+	if err != nil || Type(p) != "naive" {
+		t.Fatalf("parse: %v %v", p, err)
+	}
+	link, err := ShareLink(p)
+	if err != nil || !strings.HasPrefix(link, "naive://") {
+		t.Fatalf("export: %s %v", link, err)
+	}
+	back, err := ParseShareLink(link)
+	if err != nil || Type(back) != "naive" || Server(back) != "n.example.com" || Port(back) != 443 || back["username"] != "u" || back["password"] != "p" || Name(back) != "example" {
+		t.Fatalf("round trip: %v %v", back, err)
 	}
 }
 
@@ -57,6 +151,7 @@ func TestShareLinkRoundTrip(t *testing.T) {
 	if err := FillDeployDefaults(&params); err != nil {
 		t.Fatal(err)
 	}
+	params.SudokuServerKey, params.SudokuKey = testSudokuServer, testSudokuUser
 	for proto, proxy := range ClientProxies(params, "测试节点") {
 		link, err := ShareLink(proxy)
 		if err != nil {
@@ -111,8 +206,8 @@ func TestDeployParamsMatchScriptValidators(t *testing.T) {
 		if err != nil || len(raw) != 16 {
 			t.Fatalf("ss2022 password must be base64 of 16 bytes: %q", params.SSPassword)
 		}
-		if !regexp.MustCompile(`^[A-Za-z0-9-]{16,255}$`).MatchString(params.SudokuKey) {
-			t.Fatalf("sudoku key fails script validator: %q", params.SudokuKey)
+		if params.SudokuKey != "" || params.SudokuServerKey != "" || params.SudokuTable != "prefer_entropy" || params.SudokuPaddingRate != "0.15" {
+			t.Fatalf("unexpected Sudoku defaults: %+v", params)
 		}
 	}
 }
@@ -120,14 +215,14 @@ func TestDeployParamsMatchScriptValidators(t *testing.T) {
 func TestBuildInstallCommand(t *testing.T) {
 	params := DeployParams{Protocols: []string{"ss", "sudoku"}, Host: "203.0.113.7", IPVersion: "ipv4-prefer", BlockPrivate: true,
 		SSPort: 8388, SSCipher: "2022-blake3-aes-128-gcm", SSPassword: "AAECAwQFBgcICQoLDA0ODw==",
-		SudokuPort: 9000, SudokuKeyMode: "psk", SudokuKey: "8f0c7c55-8d4f-4c5f-9f53-1a2b3c4d5e6f", SudokuTable: "prefer_entropy", SudokuPadding: "1-15"}
+		SudokuPort: 9000, SudokuRekey: true, SudokuTable: "prefer_entropy", SudokuPaddingRate: "0.15"}
 	cmd := BuildInstallCommand(params, "")
 	for _, want := range []string{
 		"bash <(curl -fsSL '" + DefaultMihomoScriptURL + "') install -y",
 		"--protocols ss,sudoku",
 		"--ss-port 8388",
 		"--ss-password AAECAwQFBgcICQoLDA0ODw==",
-		"--sudoku-key 8f0c7c55-8d4f-4c5f-9f53-1a2b3c4d5e6f",
+		"--sudoku-port 9000 --sudoku-table prefer_entropy --sudoku-padding-rate 0.15 --sudoku-key new",
 		"--block-private 1",
 	} {
 		if !strings.Contains(cmd, want) {
@@ -154,15 +249,14 @@ func TestBuildInstallCommand(t *testing.T) {
 }
 
 func TestExtractAndApplyShareLinks(t *testing.T) {
-	params := DeployParams{Protocols: []string{"sudoku"}, Host: "1.2.3.4", SudokuKeyMode: "pair", SudokuTable: "prefer_entropy", SudokuPadding: "1-15", SudokuPort: 1}
-	payload := `{"n":"x","h":"1.2.3.4","p":20003,"k":"abcdef0123456789abcdef0123456789","a":"entropy","e":"chacha20-poly1305","m":1080,"x":true,"hd":true}`
-	output := "==> 安装完成\nsudoku://" + base64.RawURLEncoding.EncodeToString([]byte(payload)) + "\n"
+	params := DeployParams{Protocols: []string{"sudoku"}, Host: "1.2.3.4", SudokuTable: "prefer_entropy", SudokuPaddingRate: "0.15", SudokuPort: 1}
+	output := "==> 安装完成\n" + testSudokuPrefix + "1.2.3.4:20003#x\n"
 	links := ExtractShareLinks(output)
 	if len(links) != 1 {
 		t.Fatalf("expected 1 link, got %v", links)
 	}
 	found := ApplyShareLinks(&params, links)
-	if len(found) != 1 || params.SudokuKey != "abcdef0123456789abcdef0123456789" || params.SudokuPort != 20003 {
+	if len(found) != 1 || params.SudokuKey != testSudokuUser || params.SudokuServerKey != testSudokuServer || params.SudokuPaddingRate != "0" || params.SudokuTable != "prefer_ascii" || params.SudokuPort != 20003 {
 		t.Fatalf("share links not applied: %v %#v", found, params)
 	}
 }

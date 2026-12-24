@@ -5,7 +5,7 @@ go 1.26.12
 godebug multipathtcp=0
 
 require (
-	github.com/MMWOrg/mmwX-plugins/proxyparser v0.5.7
+	github.com/MMWOrg/mmwX-plugins/proxyparser v0.6.2
 	github.com/fxamacker/cbor/v2 v2.9.0
 	github.com/glebarez/sqlite v1.11.0
 	github.com/go-webauthn/webauthn v0.14.0
