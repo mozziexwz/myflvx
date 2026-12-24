@@ -4,10 +4,16 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	httpserver "go-backend/internal/http"
+	"go-backend/internal/http/handler"
+	storeRepo "go-backend/internal/store/repo"
+	"go-backend/internal/ws"
 )
 
 func TestForwardBindTunnelChangeContract(t *testing.T) {
@@ -64,7 +70,17 @@ func TestForwardBindTunnelChangeContract(t *testing.T) {
 
 func TestForwardBindEditContract(t *testing.T) {
 	const secret = "contract-jwt-secret"
-	router, repo := setupContractRouter(t, secret)
+	repo, err := storeRepo.Open(filepath.Join(t.TempDir(), "contract.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = repo.Close() })
+	h := handler.New(repo, secret)
+	// Record only commands from the edit API. Reconnect restoration can otherwise
+	// replay a newly created forward while the transaction assertions are running.
+	online := make(chan int64, 1)
+	h.WebSocketHandler().(*ws.Server).SetNodeOnlineHook(func(id int64) { online <- id })
+	router := httpserver.NewRouter(h, secret)
 	token := mustAdminToken(t, secret)
 	tunnelID, nodeID := seedTunnelDeleteTunnelWithNode(t, repo, time.Now().UnixMilli(), "bind-tunnel", "bind-node", "21000-21010")
 	server := httptest.NewServer(router)
@@ -104,6 +120,14 @@ func TestForwardBindEditContract(t *testing.T) {
 		return false, ""
 	})
 	defer stop()
+	select {
+	case id := <-online:
+		if id != nodeID {
+			t.Fatalf("unexpected online node %d", id)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("bind node did not connect")
+	}
 	waitNodeStatus(t, repo, nodeID, 1)
 	checkCommands := func(want string) {
 		t.Helper()
