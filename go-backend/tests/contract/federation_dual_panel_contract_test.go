@@ -633,7 +633,7 @@ func TestFederationRuntimeCommandPortRangeEnforcement(t *testing.T) {
 	defer providerServer.Close()
 
 	now := time.Now().UnixMilli()
-	providerNodeID := insertContractNode(t, providerRepo, "provider-portrange-node", "198.51.100.50", "44000-44010", "provider-portrange-secret", 1)
+	providerNodeID := insertContractNode(t, providerRepo, "provider-portrange-node", "198.51.100.50", "44000-44010", "provider-portrange-secret", 0)
 
 	insertPeerShare(t, providerRepo, &repo.PeerShare{
 		Name:           "portrange-share",
@@ -648,6 +648,8 @@ func TestFederationRuntimeCommandPortRangeEnforcement(t *testing.T) {
 
 	stopNode := startMockNodeSession(t, providerServer.URL, "provider-portrange-secret")
 	defer stopNode()
+	// The WebSocket handshake completes before the server registers the session.
+	waitNodeStatus(t, providerRepo, providerNodeID, 1)
 
 	sendCommand := func(token string, cmdType string, data interface{}) *httptest.ResponseRecorder {
 		payload := map[string]interface{}{
