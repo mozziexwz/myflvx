@@ -41,16 +41,8 @@ func TestReadDeadlineIsLocalToPeer(t *testing.T) {
 	if _, err := a.Read(buf); err != nil {
 		t.Fatal(err)
 	}
-	for _, set := range []func(time.Time) error{a.SetReadDeadline, a.SetDeadline} {
-		if err := set(time.Now().Add(10 * time.Millisecond)); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := a.Read(buf); !errors.Is(err, os.ErrDeadlineExceeded) {
-			t.Fatalf("expected timeout: %v", err)
-		}
-		if err := a.SetWriteDeadline(time.Time{}); err != nil {
-			t.Fatal(err)
-		}
+	checkOtherPeer := func() {
+		t.Helper()
 		client, b := connect()
 		if n, err := b.Read(buf); err != nil || string(buf[:n]) != "ping" {
 			t.Fatalf("second peer read: %v", err)
@@ -62,4 +54,17 @@ func TestReadDeadlineIsLocalToPeer(t *testing.T) {
 			t.Fatalf("second peer reply: %v", err)
 		}
 	}
+	for _, set := range []func(time.Time) error{a.SetReadDeadline, a.SetDeadline} {
+		if err := set(time.Now().Add(10 * time.Millisecond)); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := a.Read(buf); !errors.Is(err, os.ErrDeadlineExceeded) {
+			t.Fatalf("expected timeout: %v", err)
+		}
+		checkOtherPeer()
+	}
+	if err := a.SetWriteDeadline(time.Now().Add(-time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	checkOtherPeer()
 }

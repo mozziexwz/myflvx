@@ -319,6 +319,15 @@ func mieruLink(p Proxy) (string, error) {
 	return fmt.Sprintf("mierus://%s:%s@%s:%d?%s", pctEncode(user), pctEncode(pass), hostInURL(server), port, strings.Join(params, "&")), nil
 }
 
+func validateSudokuUDPMode(mode string) error {
+	switch mode {
+	case "", "on", "off", "force":
+		return nil
+	default:
+		return fmt.Errorf("Sudoku UDP 模式无效，仅支持 on、off、force")
+	}
+}
+
 func sudokuLink(p Proxy) (string, error) {
 	server, port := Server(p), Port(p)
 	pub, key := GetString(p, "server-key"), GetString(p, "key")
@@ -344,8 +353,12 @@ func sudokuLink(p Proxy) (string, error) {
 			query = append(query, "padding-rate="+rate)
 		}
 	}
-	if udp := GetString(p, "udp-mode"); udp != "" && udp != "on" {
-		query = append(query, "udp="+pctEncode(udp))
+	udp := GetString(p, "udp-mode")
+	if err := validateSudokuUDPMode(udp); err != nil {
+		return "", err
+	}
+	if udp != "" && udp != "on" {
+		query = append(query, "udp="+udp)
 	}
 	if n := GetInt(p, "conns"); n > 0 && n != 2 {
 		query = append(query, "conns="+strconv.Itoa(n))
@@ -359,7 +372,7 @@ func sudokuLink(p Proxy) (string, error) {
 
 func parseSudokuLink(link string) (Proxy, error) {
 	u, err := url.Parse(link)
-	if err != nil || u.User == nil || u.Hostname() == "" || u.Path != "" {
+	if err != nil || u.User == nil || u.Hostname() == "" || (u.Path != "" && u.Path != "/") {
 		return nil, fmt.Errorf("Sudoku v2 链接格式错误，请检查密钥和地址")
 	}
 	pub := u.User.Username()
@@ -388,6 +401,11 @@ func parseSudokuLink(link string) (Proxy, error) {
 			return nil, fmt.Errorf("Sudoku 填充率无效")
 		}
 		p["padding-rate"], _ = strconv.ParseFloat(rate, 64)
+	}
+	for _, mode := range q["udp"] {
+		if err := validateSudokuUDPMode(mode); err != nil {
+			return nil, err
+		}
 	}
 	if udp := q.Get("udp"); udp != "" {
 		p["udp-mode"] = udp

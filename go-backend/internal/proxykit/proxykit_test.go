@@ -58,7 +58,7 @@ func TestParseMihomoScriptLinks(t *testing.T) {
 
 func TestSudokuLinksAndYAML(t *testing.T) {
 	base := testSudokuPrefix + "host:443"
-	for _, query := range []string{"", "?low-entropy=true", "?padding-rate=1", "?udp=off&conns=4"} {
+	for _, query := range []string{"", "?low-entropy=true", "?padding-rate=1", "?udp=off&conns=4", "?udp=force"} {
 		link := base + query + "#%E9%A6%99%E6%B8%AF"
 		p, err := ParseShareLink(link)
 		if err != nil || Name(p) != "香港" {
@@ -74,6 +74,7 @@ func TestSudokuLinksAndYAML(t *testing.T) {
 	for _, invalid := range []string{
 		"sudoku://" + b64url(`{"h":"host","p":443,"k":"legacy"}`),
 		"sudoku://:key@host:443", testSudokuPrefix + ":443", testSudokuPrefix + "host:65536",
+		base + "/path", base + "?udp=invalid", base + "?udp=on&udp=invalid",
 		base + "?padding-rate=", base + "?padding-rate=1.01", base + "?padding-rate=0.00001",
 	} {
 		if _, err := ParseShareLink(invalid); err == nil {
@@ -82,6 +83,14 @@ func TestSudokuLinksAndYAML(t *testing.T) {
 	}
 	if _, err := ShareLink(Proxy{"type": "sudoku", "key": testSudokuUser, "server": "host", "port": 443}); err == nil {
 		t.Fatal("missing server-key accepted")
+	}
+	p, err := ParseShareLink(base + "/?low-entropy=true#name")
+	if err != nil || p["table-type"] != "prefer_entropy" || Name(p) != "name" {
+		t.Fatalf("trailing slash: %v %v", p, err)
+	}
+	p["udp-mode"] = "invalid"
+	if _, err := ShareLink(p); err == nil {
+		t.Error("invalid Sudoku udp-mode accepted")
 	}
 	params := DeployParams{Protocols: []string{"sudoku"}, Host: "host", SudokuPort: 443, SudokuTable: "prefer_entropy", IPVersion: "ipv4"}
 	for _, rate := range []string{"0", "0.0001", "0.15", "1.0000", "1"} {

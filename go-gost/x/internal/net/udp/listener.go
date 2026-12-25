@@ -175,6 +175,11 @@ func (c *conn) SetReadDeadline(t time.Time) error {
 	return nil
 }
 
+func (c *conn) SetWriteDeadline(time.Time) error {
+	// A write deadline on the shared UDP socket would affect every peer.
+	return nil
+}
+
 func (c *conn) SetDeadline(t time.Time) error {
 	if err := c.SetReadDeadline(t); err != nil {
 		return err
@@ -227,6 +232,7 @@ func (c *conn) Close() error {
 	select {
 	case <-c.closed:
 	default:
+		c.readTimer.Set(time.Time{})
 		close(c.closed)
 	}
 	return nil
