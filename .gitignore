@@ -279,3 +279,6 @@ go-backend/cmd/paneld/paneld
 
 # local Claude Code launch config
 .claude/
+
+# Keep implementation plans local
+/plans/**/*.md
